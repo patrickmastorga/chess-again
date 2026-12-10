@@ -7,7 +7,7 @@ use burn::tensor::Device;
 use clap::Parser;
 use eframe::egui::{self, Color32};
 
-use chess_again_core::{Board, GameResult, UciMove};
+use chess_again_core::{Board, GameResult, Move};
 use chess_again_dataset::{RecordRSM, StreamingLoader};
 use chess_again_gui::GuiBoard;
 
@@ -25,12 +25,12 @@ struct Args {
 #[derive(Debug, Clone)]
 struct VizBatcher;
 
-impl Batcher<RecordRSM, Vec<(Board, UciMove, GameResult)>> for VizBatcher {
+impl Batcher<RecordRSM, Vec<(Board, Move, GameResult)>> for VizBatcher {
     fn batch(
         &self,
         records: Vec<RecordRSM>,
         _device: &Device,
-    ) -> Vec<(Board, UciMove, GameResult)> {
+    ) -> Vec<(Board, Move, GameResult)> {
         records
             .into_iter()
             .map(|record| {
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     // Built without a device, then bound to one: `to_device` is how a loader
     // learns which device to assemble batches on.
-    let loader = StreamingLoader::<RecordRSM, VizBatcher, Vec<(Board, UciMove, GameResult)>>::new(
+    let loader = StreamingLoader::<RecordRSM, VizBatcher, Vec<(Board, Move, GameResult)>>::new(
         &args.dataset_dir,
         VizBatcher,
         1,

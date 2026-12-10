@@ -1,6 +1,4 @@
-use chess_again_core::{
-    Board, CastlingRights, Color, GameResult, Piece, PieceType, Square, UciMove,
-};
+use chess_again_core::{Board, CastlingRights, Color, GameResult, Move, Piece, PieceType, Square};
 
 pub const RECORD_RSM_SIZE: usize = 36;
 pub const RECORD_ERSM_SIZE: usize = 37;
@@ -56,7 +54,7 @@ impl<T: DecodeableFixedSize> Decodeable for T {
 
 /// Training data record format, without the evaluation:
 /// 32 bytes position data + en passant
-/// 1 byte (1b side to move + 7b rule50)
+/// 1 byte (1b side to move + 7b fifty_move_clock)
 /// 1 byte (4b castling rights + 2b repetition flags + 2b result)
 /// 2 bytes next move, storing the flattened policy index (13 bits used)
 /// Total: 36 bytes.
@@ -71,10 +69,10 @@ impl RecordRSM {
         pieces: &[(Square, Piece)],
         side_to_move: Color,
         castling_rights: CastlingRights,
-        ep_square: Option<Square>,
-        rule50: u8,
+        en_passant_square: Option<Square>,
+        fifty_move_clock: u8,
         repetition_count: u32,
-        next_move: UciMove,
+        next_move: Move,
         result: GameResult,
     ) -> Self {
         let mut bytes = [0u8; RECORD_RSM_SIZE];
@@ -90,12 +88,12 @@ impl RecordRSM {
                     bytes[index / 2] |= value << 4;
                 }
             }
-            if let Some(ep_square) = ep_square {
-                let ep_square = ep_square.mirrored().index();
-                if ep_square % 2 == 1 {
-                    bytes[ep_square / 2] |= 13 << 4;
+            if let Some(en_passant_square) = en_passant_square {
+                let en_passant_index = en_passant_square.mirrored().index();
+                if en_passant_index % 2 == 1 {
+                    bytes[en_passant_index / 2] |= 13 << 4;
                 } else {
-                    bytes[ep_square / 2] |= 13;
+                    bytes[en_passant_index / 2] |= 13;
                 }
             }
             // Results are always stored relative to the side to move
@@ -106,7 +104,7 @@ impl RecordRSM {
                 GameResult::WhiteWin => 2u8,
             };
             let castling_rights = castling_rights.flipped().bits();
-            bytes[32] = (side_to_move as u8) << 7 | (rule50 as u8);
+            bytes[32] = (side_to_move as u8) << 7 | (fifty_move_clock as u8);
             bytes[33] = castling_rights << 4 | repetition << 2 | result;
             bytes[34..36]
                 .copy_from_slice(&(encode_move(next_move.mirrored()) as u16).to_le_bytes());
@@ -121,12 +119,12 @@ impl RecordRSM {
                     bytes[index / 2] |= value << 4;
                 }
             }
-            if let Some(ep_square) = ep_square {
-                let ep_square = ep_square.index();
-                if ep_square % 2 == 1 {
-                    bytes[ep_square / 2] |= 13 << 4;
+            if let Some(en_passant_square) = en_passant_square {
+                let en_passant_index = en_passant_square.index();
+                if en_passant_index % 2 == 1 {
+                    bytes[en_passant_index / 2] |= 13 << 4;
                 } else {
-                    bytes[ep_square / 2] |= 13;
+                    bytes[en_passant_index / 2] |= 13;
                 }
             }
             let result = match result {
@@ -135,7 +133,7 @@ impl RecordRSM {
                 GameResult::BlackWin => 2u8,
             };
             let castling_rights = castling_rights.bits();
-            bytes[32] = (side_to_move as u8) << 7 | (rule50 as u8);
+            bytes[32] = (side_to_move as u8) << 7 | (fifty_move_clock as u8);
             bytes[33] = castling_rights << 4 | repetition << 2 | result;
             bytes[34..36].copy_from_slice(&(encode_move(next_move) as u16).to_le_bytes());
             Self { bytes }
@@ -147,31 +145,29 @@ impl RecordRSM {
         self._decode(true)
     }
 
-    pub fn from_board(board: &Board, next_move: UciMove, result: GameResult) -> Self {
+    pub fn from_board(board: &Board, next_move: Move, result: GameResult) -> Self {
         let pieces = board.pieces();
         Self::encode(
             &pieces,
-            board.active_color(),
+            board.side_to_move(),
             board.castling_rights(),
-            board.ep_square(),
-            board.rule50(),
+            board.en_passant_square(),
+            board.fifty_move_clock(),
             board.repetition_count(),
             next_move,
             result,
         )
     }
 
-    pub fn to_board(&self) -> Result<(Board, UciMove, GameResult), String> {
+    pub fn to_board(&self) -> Result<(Board, Move, GameResult), String> {
         let decoded = self.decode()?;
-        let halfmove_number =
-            decoded.rule50 as u32 + decoded.rule50 as u32 % 2 + decoded.side_to_move as u32;
         Ok((
             Board::new(
                 &decoded.pieces,
+                decoded.side_to_move,
                 decoded.castling_rights,
-                decoded.ep_square,
-                halfmove_number,
-                decoded.rule50,
+                decoded.en_passant_square,
+                decoded.fifty_move_clock,
             )?,
             decoded.next_move,
             decoded.result,
@@ -179,16 +175,19 @@ impl RecordRSM {
     }
 
     // decodes the position, while keeping it normalized (white is to move)
-    pub fn to_board_force_white(&self) -> Result<(Board, Color, UciMove, GameResult), String> {
+    pub fn to_board_force_white(&self) -> Result<(Board, Color, Move, GameResult), String> {
         let decoded = self._decode(false)?;
-        let halfmove_number = decoded.rule50 as u32 + decoded.rule50 as u32 % 2;
         Ok((
             Board::new(
                 &decoded.pieces,
+                // The pieces and castling rights are stored in the normalized
+                // frame, so the decoded position has White to move regardless
+                // of the stored color. `side_to_move` below still reports the
+                // stored color so callers can un-normalize.
+                Color::White,
                 decoded.castling_rights,
-                decoded.ep_square,
-                halfmove_number,
-                decoded.rule50,
+                decoded.en_passant_square,
+                decoded.fifty_move_clock,
             )?,
             decoded.side_to_move,
             decoded.next_move,
@@ -206,20 +205,20 @@ impl RecordRSM {
 
         if unnormalize && side_to_move == Color::Black {
             let mut pieces = Vec::new();
-            let mut ep_square = None;
+            let mut en_passant_square = None;
             for i in 0..32 {
                 for (offset, value) in [(0, bytes[i] & 0x0F), (1, bytes[i] >> 4)] {
                     let square = Square::from_index((i * 2 + offset) as u8)
                         .expect("guaranteed valid square")
                         .mirrored();
                     if value == 13 {
-                        ep_square = Some(square);
+                        en_passant_square = Some(square);
                     } else if value != 0 {
                         pieces.push((square, from_piece_value(value, true)?));
                     }
                 }
             }
-            let rule50 = (bytes[32] & 0x7F) as u32;
+            let fifty_move_clock = (bytes[32] & 0x7F) as u32;
             let castling_rights = CastlingRights::from_bits(bytes[33] >> 4).flipped();
             let repetition_count = (bytes[33] >> 2) & 0b11;
             let result = match bytes[33] & 0b11 {
@@ -234,27 +233,27 @@ impl RecordRSM {
                 pieces,
                 side_to_move,
                 castling_rights,
-                ep_square,
-                rule50: rule50 as u8,
+                en_passant_square,
+                fifty_move_clock: fifty_move_clock as u8,
                 repetition_count: repetition_count as u32,
                 next_move,
                 result,
             })
         } else {
             let mut pieces = Vec::new();
-            let mut ep_square = None;
+            let mut en_passant_square = None;
             for i in 0..32 {
                 for (offset, value) in [(0, bytes[i] & 0x0F), (1, bytes[i] >> 4)] {
                     let square = Square::from_index((i * 2 + offset) as u8)
                         .expect("guaranteed valid square");
                     if value == 13 {
-                        ep_square = Some(square);
+                        en_passant_square = Some(square);
                     } else if value != 0 {
                         pieces.push((square, from_piece_value(value, false)?));
                     }
                 }
             }
-            let rule50 = (bytes[32] & 0x7F) as u32;
+            let fifty_move_clock = (bytes[32] & 0x7F) as u32;
             let castling_rights = CastlingRights::from_bits(bytes[33] >> 4);
             let repetition_count = (bytes[33] >> 2) & 0b11;
             let result = match bytes[33] & 0b11 {
@@ -268,8 +267,8 @@ impl RecordRSM {
                 pieces,
                 side_to_move,
                 castling_rights,
-                ep_square,
-                rule50: rule50 as u8,
+                en_passant_square,
+                fifty_move_clock: fifty_move_clock as u8,
                 repetition_count: repetition_count as u32,
                 next_move,
                 result,
@@ -293,7 +292,7 @@ impl DecodeableFixedSize for RecordRSM {
         // And the record must decode to a position with White to move, which
         // is the normalization the encoder promises.
         let (board, ..) = self.to_board_force_white()?;
-        if board.active_color() != Color::White {
+        if board.side_to_move() != Color::White {
             return Err("decoded board does not have White to move".to_string());
         }
         Ok(())
@@ -304,10 +303,10 @@ pub struct RecordRSMDecodeResult {
     pub pieces: Vec<(Square, Piece)>,
     pub side_to_move: Color,
     pub castling_rights: CastlingRights,
-    pub ep_square: Option<Square>,
-    pub rule50: u8,
+    pub en_passant_square: Option<Square>,
+    pub fifty_move_clock: u8,
     pub repetition_count: u32,
-    pub next_move: UciMove,
+    pub next_move: Move,
     pub result: GameResult,
 }
 
@@ -326,10 +325,10 @@ impl RecordERSM {
         pieces: &[(Square, Piece)],
         side_to_move: Color,
         castling_rights: CastlingRights,
-        ep_square: Option<Square>,
-        rule50: u8,
+        en_passant_square: Option<Square>,
+        fifty_move_clock: u8,
         repetition_count: u32,
-        next_move: UciMove,
+        next_move: Move,
         eval: f32,
         result: GameResult,
     ) -> Self {
@@ -337,8 +336,8 @@ impl RecordERSM {
             pieces,
             side_to_move,
             castling_rights,
-            ep_square,
-            rule50,
+            en_passant_square,
+            fifty_move_clock,
             repetition_count,
             next_move,
             result,
@@ -367,14 +366,14 @@ impl RecordERSM {
         self._decode(true)
     }
 
-    pub fn from_board(board: &Board, next_move: UciMove, eval: f32, result: GameResult) -> Self {
+    pub fn from_board(board: &Board, next_move: Move, eval: f32, result: GameResult) -> Self {
         let pieces = board.pieces();
         Self::encode(
             &pieces,
-            board.active_color(),
+            board.side_to_move(),
             board.castling_rights(),
-            board.ep_square(),
-            board.rule50(),
+            board.en_passant_square(),
+            board.fifty_move_clock(),
             board.repetition_count(),
             next_move,
             eval,
@@ -382,17 +381,15 @@ impl RecordERSM {
         )
     }
 
-    pub fn to_board(&self) -> Result<(Board, UciMove, f32, GameResult), String> {
+    pub fn to_board(&self) -> Result<(Board, Move, f32, GameResult), String> {
         let decoded = self.decode()?;
-        let halfmove_number =
-            decoded.rule50 as u32 + decoded.rule50 as u32 % 2 + decoded.side_to_move as u32;
         Ok((
             Board::new(
                 &decoded.pieces,
+                decoded.side_to_move,
                 decoded.castling_rights,
-                decoded.ep_square,
-                halfmove_number,
-                decoded.rule50,
+                decoded.en_passant_square,
+                decoded.fifty_move_clock,
             )?,
             decoded.next_move,
             decoded.eval,
@@ -401,16 +398,18 @@ impl RecordERSM {
     }
 
     // decodes the position, while keeping it normalized (white is to move)
-    pub fn to_board_force_white(&self) -> Result<(Board, Color, UciMove, f32, GameResult), String> {
+    pub fn to_board_force_white(&self) -> Result<(Board, Color, Move, f32, GameResult), String> {
         let decoded = self._decode(false)?;
-        let halfmove_number = decoded.rule50 as u32 + decoded.rule50 as u32 % 2;
         Ok((
             Board::new(
                 &decoded.pieces,
+                // See RecordRSM::to_board_force_white: the decoded position is
+                // always normalized to White to move, while the returned color
+                // preserves the stored orientation.
+                Color::White,
                 decoded.castling_rights,
-                decoded.ep_square,
-                halfmove_number,
-                decoded.rule50,
+                decoded.en_passant_square,
+                decoded.fifty_move_clock,
             )?,
             decoded.side_to_move,
             decoded.next_move,
@@ -426,8 +425,8 @@ impl RecordERSM {
             pieces: decoded.pieces,
             side_to_move: decoded.side_to_move,
             castling_rights: decoded.castling_rights,
-            ep_square: decoded.ep_square,
-            rule50: decoded.rule50,
+            en_passant_square: decoded.en_passant_square,
+            fifty_move_clock: decoded.fifty_move_clock,
             repetition_count: decoded.repetition_count,
             next_move: decoded.next_move,
             eval: match decoded.side_to_move {
@@ -451,7 +450,7 @@ impl DecodeableFixedSize for RecordERSM {
     fn validate(&self) -> Result<(), String> {
         self.decode()?;
         let (board, ..) = self.to_board_force_white()?;
-        if board.active_color() != Color::White {
+        if board.side_to_move() != Color::White {
             return Err("decoded board does not have White to move".to_string());
         }
         Ok(())
@@ -462,10 +461,10 @@ pub struct RecordERSMDecodeResult {
     pub pieces: Vec<(Square, Piece)>,
     pub side_to_move: Color,
     pub castling_rights: CastlingRights,
-    pub ep_square: Option<Square>,
-    pub rule50: u8,
+    pub en_passant_square: Option<Square>,
+    pub fifty_move_clock: u8,
     pub repetition_count: u32,
-    pub next_move: UciMove,
+    pub next_move: Move,
     pub eval: f32,
     pub result: GameResult,
 }
@@ -509,7 +508,7 @@ fn decode_eval(value: u8) -> f32 {
 }
 
 /// Flattens a move into its index in the model's policy vector.
-pub fn encode_move(mv: UciMove) -> usize {
+pub fn encode_move(mv: Move) -> usize {
     match mv.promotion() {
         None => mv.source().index() * 64 + mv.dest().index(),
         Some(piece_type) => {
@@ -518,7 +517,7 @@ pub fn encode_move(mv: UciMove) -> usize {
                 PieceType::Bishop => 1,
                 PieceType::Rook => 2,
                 PieceType::Queen => 3,
-                // Not reachable: UciMove rejects pawn/king promotions.
+                // Not reachable: Move rejects pawn/king promotions.
                 PieceType::Pawn | PieceType::King => 4,
             };
             N_NON_PROMOTION_MOVE_INDICES
@@ -529,7 +528,7 @@ pub fn encode_move(mv: UciMove) -> usize {
 }
 
 /// Rebuilds a move from its index in the model's policy vector.
-pub fn decode_move(index: usize) -> Result<UciMove, String> {
+pub fn decode_move(index: usize) -> Result<Move, String> {
     if index >= N_MOVE_INDICES {
         return Err(format!("move index out of range: {index}"));
     }
@@ -537,7 +536,7 @@ pub fn decode_move(index: usize) -> Result<UciMove, String> {
     if index < N_NON_PROMOTION_MOVE_INDICES {
         let source = Square::from_index((index / 64) as u8)?;
         let dest = Square::from_index((index % 64) as u8)?;
-        return UciMove::new(source, dest, None).map_err(str::to_string);
+        return Ok(Move::new(source, dest, None));
     }
 
     let promotion = index - N_NON_PROMOTION_MOVE_INDICES;
@@ -549,7 +548,7 @@ pub fn decode_move(index: usize) -> Result<UciMove, String> {
     };
     let source = Square::new(6, (promotion / 4 / 8) as u8)?;
     let dest = Square::new(7, (promotion / 4 % 8) as u8)?;
-    UciMove::new(source, dest, Some(piece)).map_err(str::to_string)
+    Ok(Move::new(source, dest, Some(piece)))
 }
 
 #[cfg(test)]
@@ -568,7 +567,7 @@ mod tests {
             record.to_board().expect("record should decode");
 
         assert_eq!(decoded_board.to_fen(), board.to_fen());
-        assert_eq!(decoded_move, UciMove::from(mv));
+        assert_eq!(decoded_move, Move::from(mv));
         assert_eq!(result, GameResult::WhiteWin);
         assert!((eval - 42.0).abs() < 5.0);
     }
@@ -590,7 +589,7 @@ mod tests {
             decoded_board.to_fen(),
             "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
         );
-        assert_eq!(decoded_move.mirrored(), UciMove::from(mv));
+        assert_eq!(decoded_move.mirrored(), Move::from(mv));
         assert!((white_view_eval + 42.0).abs() < 5.0);
         assert_eq!(white_view_result, GameResult::BlackWin);
     }
@@ -607,7 +606,7 @@ mod tests {
             board.make_move_unchecked(mv);
         }
 
-        assert_eq!(board.active_color(), Color::Black);
+        assert_eq!(board.side_to_move(), Color::Black);
         assert_eq!(board.castling_rights().bits(), 0);
         assert_eq!(board.repetition_count(), 3);
 
@@ -617,7 +616,7 @@ mod tests {
             let mv = Move::from_san(san, &board).expect("repetition move should be legal");
             board.make_move_unchecked(mv);
         }
-        assert_eq!(board.active_color(), Color::Black);
+        assert_eq!(board.side_to_move(), Color::Black);
         assert_eq!(board.castling_rights().bits(), 0);
         assert_eq!(board.repetition_count(), 4);
 
@@ -647,13 +646,13 @@ mod tests {
         ];
         for fen in fens {
             let board = Board::from_fen(fen).expect("test position should be valid");
-            let flip = board.active_color() == Color::Black;
+            let flip = board.side_to_move() == Color::Black;
             let mut seen = Vec::new();
             for mv in board.legal_moves() {
                 // Sharing one index is only valid inside the normalized frame,
                 // so normalize before encoding - exactly what record encoding
                 // does - and expect decode to hand back that same move.
-                let mv = UciMove::from(mv);
+                let mv = Move::from(mv);
                 let mv = if flip { mv.mirrored() } else { mv };
                 let index = encode_move(mv);
                 assert!(
@@ -703,7 +702,7 @@ mod tests {
         let board = Board::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
             .expect("test position should be valid");
         let mv = Move::from_san("e5", &board).expect("e5 should be legal");
-        let uci = UciMove::from(mv);
+        let uci = Move::from(mv);
 
         let rsm = RecordRSM::from_board(&board, uci, GameResult::WhiteWin);
         let ersm = RecordERSM::from_board(&board, uci, 42.0, GameResult::WhiteWin);
@@ -736,7 +735,7 @@ mod tests {
         let board = Board::from_fen("4k3/7P/8/8/8/8/8/4K3 w - - 0 1")
             .expect("test position should be valid");
         let mv = Move::from_san("h8=Q", &board).expect("h8=Q should be legal");
-        let uci = UciMove::from(mv);
+        let uci = Move::from(mv);
         let record = RecordERSM::from_board(&board, uci, 0.0, GameResult::Draw);
 
         // The move lives at the end of the RSM prefix, not the end of the

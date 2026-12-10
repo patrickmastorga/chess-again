@@ -6,10 +6,10 @@ pub const STARTING_FEN: &'static str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQK
 
 struct Fen {
     piece_placement: String,
-    active_color: String,
+    side_to_move: String,
     castling_rights: String,
     en_passant: String,
-    halfmove_clock: String,
+    fifty_move_clock: String,
     fullmove_number: String,
 }
 
@@ -21,10 +21,10 @@ impl Fen {
         }
 
         let piece_placement = parts[0].to_string();
-        let active_color = parts[1].to_string();
+        let side_to_move = parts[1].to_string();
         let castling_rights = parts[2].to_string();
         let en_passant = parts[3].to_string();
-        let halfmove_clock = parts[4].to_string();
+        let fifty_move_clock = parts[4].to_string();
         let fullmove_number = parts[5].to_string();
 
         // verify format
@@ -56,7 +56,7 @@ impl Fen {
             }
         }
 
-        if active_color != "w" && active_color != "b" {
+        if side_to_move != "w" && side_to_move != "b" {
             return Err("FEN active color must be 'w' or 'b'.".to_string());
         }
 
@@ -83,8 +83,11 @@ impl Fen {
             }
         }
 
-        if halfmove_clock.parse::<u32>().is_err() {
-            return Err(format!("Invalid FEN halfmove clock '{}'.", halfmove_clock));
+        if fifty_move_clock.parse::<u32>().is_err() {
+            return Err(format!(
+                "Invalid FEN fifty_move_clock '{}'.",
+                fifty_move_clock
+            ));
         }
         match fullmove_number.parse::<u32>() {
             Ok(0) | Err(_) => {
@@ -98,10 +101,10 @@ impl Fen {
 
         let fen = Fen {
             piece_placement,
-            active_color,
+            side_to_move,
             castling_rights,
             en_passant,
-            halfmove_clock,
+            fifty_move_clock,
             fullmove_number,
         };
         Ok(fen)
@@ -141,8 +144,8 @@ impl Fen {
         pieces
     }
 
-    pub fn active_color(&self) -> Color {
-        match self.active_color.as_str() {
+    pub fn side_to_move(&self) -> Color {
+        match self.side_to_move.as_str() {
             "w" => Color::White,
             "b" => Color::Black,
             _ => unreachable!("active color was validated above"),
@@ -164,7 +167,7 @@ impl Fen {
         rights
     }
 
-    pub fn en_passant(&self) -> Option<Square> {
+    pub fn en_passant_square(&self) -> Option<Square> {
         match self.en_passant.as_str() {
             "-" => None,
             square => {
@@ -173,12 +176,13 @@ impl Fen {
         }
     }
 
-    pub fn halfmove_clock(&self) -> u32 {
-        self.halfmove_clock
+    pub fn fifty_move_clock(&self) -> u32 {
+        self.fifty_move_clock
             .parse()
-            .expect("Halfmove clock validated above.")
+            .expect("fifty_move_clock clock validated above.")
     }
 
+    #[allow(dead_code)]
     pub fn fullmove_number(&self) -> u32 {
         self.fullmove_number
             .parse()
@@ -192,10 +196,10 @@ impl Display for Fen {
             f,
             "{} {} {} {} {} {}",
             self.piece_placement,
-            self.active_color,
+            self.side_to_move,
             self.castling_rights,
             self.en_passant,
-            self.halfmove_clock,
+            self.fifty_move_clock,
             self.fullmove_number
         )
     }
@@ -209,13 +213,12 @@ impl Board {
     pub fn from_fen(fen: &str) -> Result<Self, String> {
         let fen = Fen::from_str(fen)?;
         let pieces = fen.piece_placement();
-        let halfmove_number = 2 * (fen.fullmove_number() - 1) + fen.active_color() as u32;
         Board::new(
             &pieces,
+            fen.side_to_move(),
             fen.castling_rights(),
-            fen.en_passant(),
-            halfmove_number,
-            fen.halfmove_clock() as u8,
+            fen.en_passant_square(),
+            fen.fifty_move_clock() as u8,
         )
         .map_err(|error| format!("Invalid FEN position: {error}"))
     }
@@ -258,7 +261,7 @@ impl Board {
             }
         }
         fen.push(' ');
-        fen.push(if self.active_color() == Color::White {
+        fen.push(if self.side_to_move() == Color::White {
             'w'
         } else {
             'b'
@@ -281,7 +284,7 @@ impl Board {
             }
         }
         fen.push(' ');
-        match self.ep_square() {
+        match self.en_passant_square() {
             Some(square) => {
                 fen.push_str(&square.algebraic());
             }
@@ -291,8 +294,8 @@ impl Board {
         }
         fen.push_str(&format!(
             " {} {}",
-            self.rule50(),
-            self.halfmove_number() / 2 + 1
+            self.fifty_move_clock(),
+            self.moves().len() / 2 + 1
         )); // halfmove and fullmove clocks
         fen
     }

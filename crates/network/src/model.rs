@@ -7,7 +7,7 @@
 //  - dim 13 side to move
 //  - dims 14 - 17 castling rights
 //  - dim 18 repetition scalar
-//  - dim 19 rule50 scalar
+//  - dim 19 fifty_move_clock scalar
 // Token positions are flipped so that the side-to-move is always at the bottom.
 // Dims 13-19 are identical on all 64 tokens
 // linear projection (64, 20) -> (64, d_model), shared across tokens.

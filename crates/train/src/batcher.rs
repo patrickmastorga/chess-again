@@ -73,13 +73,13 @@ fn encode_input(board: &Board, bytes: [u8; RECORD_RSM_SIZE]) -> Vec<f32> {
         };
         input[square.index() * N_INPUT_FEATURES + color_offset + piece.piece_type as usize] = 1.0;
     }
-    if let Some(square) = board.ep_square() {
+    if let Some(square) = board.en_passant_square() {
         input[square.index() * N_INPUT_FEATURES + 12] = 1.0;
     }
 
     let castling = board.castling_rights();
     let repetition = ((bytes[33] >> 2) & 0b11) as f32 / 2.0;
-    let rule50 = board.rule50() as f32 / 100.0;
+    let fifty_move_clock = board.fifty_move_clock() as f32 / 100.0;
     for square in 0..N_SQUARES {
         let offset = square * N_INPUT_FEATURES;
         input[offset + 13] = 1.0;
@@ -88,7 +88,7 @@ fn encode_input(board: &Board, bytes: [u8; RECORD_RSM_SIZE]) -> Vec<f32> {
         input[offset + 16] = castling.kingside(Color::Black) as u8 as f32;
         input[offset + 17] = castling.queenside(Color::Black) as u8 as f32;
         input[offset + 18] = repetition;
-        input[offset + 19] = rule50;
+        input[offset + 19] = fifty_move_clock;
     }
     input
 }

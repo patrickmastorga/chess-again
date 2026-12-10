@@ -6,7 +6,7 @@ use clap::Parser;
 use eframe::egui;
 use egui::Color32;
 
-use chess_again_core::{Color, Engine, Game, GameResult, Move, Score, UciEngine};
+use chess_again_core::{Color, Engine, Game, GameResult, Score, UciEngine};
 use chess_again_gui::InteractiveGuiBoard;
 
 const ENGINE_MOVETIME_MS: u64 = 1_000;
@@ -71,9 +71,9 @@ fn main() -> anyhow::Result<()> {
                         (Err(error), _) => status = error,
                         (Ok(_), true) => {
                             status = if board.flipped() {
-                                "New game — you play Black.".to_owned()
-                            } else {
                                 "New game — you play White.".to_owned()
+                            } else {
+                                "New game — you play Black.".to_owned()
                             }
                         }
                         (Ok(_), false) => {}
@@ -98,7 +98,7 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     ui.label(format!(
                         "{} to move",
-                        match board.game.board().active_color() {
+                        match board.game.board().side_to_move() {
                             Color::White => "White",
                             Color::Black => "Black",
                         }
@@ -124,12 +124,8 @@ fn main() -> anyhow::Result<()> {
                     eval = result
                         .eval
                         .map(|score| format_eval(score, engine_color(&board)));
-                    match Move::from_uci(result.best_move, board.game.board())
-                        .map_err(|error| error.to_string())
-                        .and_then(|mv| board.game.make_move(mv))
-                    {
-                        Ok(_) => {}
-                        Err(error) => status = error,
+                    if let Err(error) = board.game.make_move(result.best_move) {
+                        status = error;
                     }
                 }
                 Ok(None) => {}
@@ -165,7 +161,7 @@ fn engine_color(board: &InteractiveGuiBoard) -> Color {
 }
 
 fn is_engine_turn(board: &InteractiveGuiBoard) -> bool {
-    board.game.result().is_none() && board.game.board().active_color() == engine_color(board)
+    board.game.result().is_none() && board.game.board().side_to_move() == engine_color(board)
 }
 
 /// Renders a score from White's point of view, e.g. "+0.32" or "mate in 3".

@@ -5,15 +5,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::engine::{Engine, Score, SearchResult, UciMove};
+use crate::board::Move;
+use crate::engine::{Engine, Score, SearchResult};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum UciEvent {
     BestMove {
-        best: UciMove,
-        ponder: Option<UciMove>,
+        best: Move,
+        ponder: Option<Move>,
     },
     Info(Info),
     Other(String),
@@ -25,7 +26,7 @@ pub struct Info {
     pub depth: Option<u32>,
     pub score: Option<Score>,
     pub nodes: Option<u64>,
-    pub pv: Vec<UciMove>,
+    pub pv: Vec<Move>,
 }
 
 pub enum Go {
@@ -109,7 +110,7 @@ impl UciEngine {
     }
 
     /// `moves` are UCI strings like "e2e4", applied after the FEN.
-    pub fn send_position(&mut self, fen: &str, moves: &[UciMove]) -> io::Result<()> {
+    pub fn send_position(&mut self, fen: &str, moves: &[Move]) -> io::Result<()> {
         let mut cmd = format!("position fen {fen}");
         if !moves.is_empty() {
             cmd.push_str(" moves");
@@ -273,10 +274,10 @@ fn parse_line(line: &str) -> UciEvent {
     if let Some(rest) = line.strip_prefix("bestmove ") {
         let mut words = rest.split_whitespace();
         let best =
-            UciMove::from_string(words.next().expect("bestmove response must include a move"))
+            Move::from_uci_str(words.next().expect("bestmove response must include a move"))
                 .expect("bestmove response must contain a valid UCI move");
         let ponder = match (words.next(), words.next()) {
-            (Some("ponder"), Some(move_text)) => UciMove::from_string(move_text).ok(),
+            (Some("ponder"), Some(move_text)) => Move::from_uci_str(move_text).ok(),
             _ => None,
         };
         return UciEvent::BestMove { best, ponder };
@@ -307,7 +308,7 @@ fn parse_info(line: &str) -> Info {
                 // pv is the last field
                 info.pv = w[i + 1..]
                     .iter()
-                    .map_while(|move_text| UciMove::from_string(move_text).ok())
+                    .map_while(|move_text| Move::from_uci_str(move_text).ok())
                     .collect();
                 break;
             }
@@ -338,7 +339,7 @@ mod tests {
 
         assert_eq!(info.depth, Some(12));
         assert_eq!(
-            info.pv.iter().map(UciMove::to_string).collect::<Vec<_>>(),
+            info.pv.iter().map(Move::to_string).collect::<Vec<_>>(),
             ["e2e4", "e7e5"]
         );
     }
@@ -349,7 +350,7 @@ mod tests {
             panic!("expected bestmove event");
         };
 
-        assert_eq!(best, UciMove::NULL);
+        assert_eq!(best, Move::NULL);
         assert_eq!(best.to_string(), "0000");
         assert_eq!(ponder, None);
     }

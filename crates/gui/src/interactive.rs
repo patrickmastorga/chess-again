@@ -1,6 +1,6 @@
 use egui::{Color32, Pos2};
 
-use chess_again_core::{Game, Move, MoveType, Piece, PieceType, Square};
+use chess_again_core::{Game, Move, Piece, PieceType, Square};
 
 use crate::board::GuiBoard;
 
@@ -195,7 +195,7 @@ impl InteractiveGuiBoard {
                     }
                 }
                 if !handled {
-                    let turn = self.game.board().active_color();
+                    let turn = self.game.board().side_to_move();
                     match self.game.board().piece_at(square) {
                         Some(piece) if piece.color == turn => {
                             self.dragging = Some((piece, square));
@@ -228,8 +228,8 @@ impl InteractiveGuiBoard {
             .filter(|mv| mv.source() == from && mv.dest() == to)
             .find(|mv| {
                 !matches!(
-                    mv.move_type(),
-                    MoveType::Promotion(piece) if piece != PieceType::Queen
+                    mv.promotion(),
+                    Some(piece) if piece != PieceType::Queen
                 )
             })
             .copied()

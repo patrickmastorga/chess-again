@@ -1,5 +1,5 @@
 .vscode/
-/target
+target/
 /data
 /artifacts
 .cargo/config.toml

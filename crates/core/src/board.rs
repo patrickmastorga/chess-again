@@ -2,22 +2,6 @@ use std::fmt::{Display, Formatter};
 
 use crate::bitboard::Bitboard;
 
-/// The two chess colors, with values matching array indices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Color {
-    White = 0,
-    Black = 1,
-}
-
-impl Color {
-    pub fn opposite(self) -> Color {
-        match self {
-            Color::White => Color::Black,
-            Color::Black => Color::White,
-        }
-    }
-}
-
 /// The six piece types, with values matching array indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PieceType {
@@ -27,6 +11,23 @@ pub enum PieceType {
     Rook = 3,
     Queen = 4,
     King = 5,
+}
+
+/// The two chess colors, with values matching array indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    White = 0,
+    Black = 1,
+}
+
+impl Color {
+    /// Returns the opposite color
+    pub fn opposite(self) -> Color {
+        match self {
+            Color::White => Color::Black,
+            Color::Black => Color::White,
+        }
+    }
 }
 
 /// A colored chess piece.
@@ -125,44 +126,82 @@ impl Square {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoveType {
-    Regular,
-    Castling(bool),
-    EnPassant(u8),
-    Promotion(PieceType),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Move {
     source: Square,
     dest: Square,
-    move_type: MoveType,
+    promotion: Option<PieceType>,
 }
 
 impl Move {
+    pub const NULL: Self = Self {
+        source: Square::from_index_unchecked(0),
+        dest: Square::from_index_unchecked(0),
+        promotion: None,
+    };
+
+    pub const fn new(source: Square, dest: Square, promotion: Option<PieceType>) -> Self {
+        Self {
+            source,
+            dest,
+            promotion,
+        }
+    }
+
+    /// The source square of the move.
     pub const fn source(&self) -> Square {
         self.source
     }
 
+    /// The destination square of the move.
     pub const fn dest(&self) -> Square {
         self.dest
     }
 
-    pub const fn move_type(&self) -> MoveType {
-        self.move_type
+    /// The piece type to which a pawn promotes, if this is a promotion move.
+    pub const fn promotion(&self) -> Option<PieceType> {
+        self.promotion
     }
 
-    pub(crate) const fn new(source: Square, dest: Square, move_type: MoveType) -> Self {
+    pub fn from_uci_str(s: &str) -> Result<Self, String> {
+        let input = s.trim().to_ascii_lowercase();
+        if input == "0000" {
+            return Ok(Self::NULL);
+        }
+        let input_bytes = input.as_bytes();
+        if input_bytes.len() != 4 && input_bytes.len() != 5 {
+            return Err(format!("Invalid UCI string: '{input}'"));
+        }
+
+        let from = Square::from_algebraic(&input[0..2])
+            .map_err(|_| format!("Invalid UCI string: '{input}'"))?;
+        let to = Square::from_algebraic(&input[2..4])
+            .map_err(|_| format!("Invalid UCI string: '{input}'"))?;
+        let promotion = match input_bytes.get(4) {
+            None => None,
+            Some(b'n') => Some(PieceType::Knight),
+            Some(b'b') => Some(PieceType::Bishop),
+            Some(b'r') => Some(PieceType::Rook),
+            Some(b'q') => Some(PieceType::Queen),
+            Some(_) => return Err(format!("Invalid UCI promotion: '{input}'")),
+        };
+        Ok(Self::new(from, to, promotion))
+    }
+
+    pub fn mirrored(&self) -> Self {
         Self {
-            source,
-            dest,
-            move_type,
+            source: self.source.mirrored(),
+            dest: self.dest.mirrored(),
+            promotion: self.promotion,
         }
     }
 }
 
 impl Display for Move {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        if self == &Move::NULL {
+            return write!(f, "0000");
+        }
+
         write!(
             f,
             "{}{}",
@@ -170,7 +209,7 @@ impl Display for Move {
             self.dest().algebraic()
         )?;
 
-        if let MoveType::Promotion(piece_type) = self.move_type() {
+        if let Some(piece_type) = self.promotion() {
             let promotion = match piece_type {
                 PieceType::Knight => 'n',
                 PieceType::Bishop => 'b',
@@ -257,7 +296,7 @@ impl CastlingRights {
     pub fn flipped(&self) -> Self {
         let black = self.0 >> 2;
         let white = self.0 & 0b0011;
-        Self((black) | (white << 2))
+        Self((white << 2) | black)
     }
 }
 
@@ -265,8 +304,8 @@ impl CastlingRights {
 #[derive(Debug, Clone, Copy)]
 struct BoardMetadata {
     castling_rights: CastlingRights,
-    ep_square: Option<Square>,
-    rule50: u8,
+    en_passant_square: Option<Square>, // square that a pawn has just double-jumped over, if any
+    fifty_move_clock: u8,
     zobrist: u64,
 }
 
@@ -275,34 +314,27 @@ struct BoardMetadata {
 pub struct Board {
     colors: [Bitboard; 2], // indexed by Color
     pieces: [Bitboard; 6], // indexed by PieceType
-    halfmove_number: u32,
-    active_color: Color,
+    side_to_move: Color,
     metadata: Vec<BoardMetadata>,
     moves: Vec<(Move, Option<PieceType>)>,
 }
 impl Board {
     pub fn new(
         pieces: &[(Square, Piece)],
+        side_to_move: Color,
         castling_rights: CastlingRights,
-        ep_square: Option<Square>,
-        halfmove_number: u32,
-        rule50: u8,
+        en_passant_square: Option<Square>,
+        fifty_move_clock: u8,
     ) -> Result<Self, String> {
-        let rule50 = rule50.min(100);
-        let active_color = if halfmove_number % 2 == 0 {
-            Color::White
-        } else {
-            Color::Black
-        };
+        let fifty_move_clock = fifty_move_clock.min(100);
         let mut board = Board {
             colors: [Bitboard::EMPTY; 2],
             pieces: [Bitboard::EMPTY; 6],
-            halfmove_number,
-            active_color,
+            side_to_move,
             metadata: vec![BoardMetadata {
                 castling_rights,
-                ep_square,
-                rule50: rule50,
+                en_passant_square,
+                fifty_move_clock: fifty_move_clock,
                 zobrist: 0,
             }],
             moves: Vec::new(),
@@ -312,7 +344,7 @@ impl Board {
             board.put_piece(piece.piece_type, piece.color, square.index());
         }
 
-        if active_color == Color::Black {
+        if side_to_move == Color::Black {
             *board.zobrist_mut() ^= zobrist::color();
         }
 
@@ -329,8 +361,8 @@ impl Board {
             *board.zobrist_mut() ^= zobrist::queenside_castling(Color::Black);
         }
 
-        if let Some(ep_square) = ep_square {
-            *board.zobrist_mut() ^= zobrist::en_passant(ep_square.index());
+        if let Some(en_passant_square) = en_passant_square {
+            *board.zobrist_mut() ^= zobrist::en_passant(en_passant_square.index());
         }
 
         // validate board
@@ -352,7 +384,7 @@ impl Board {
             .expect("validated above.");
 
         // castling rights are valid
-        if castling_rights.kingside(Color::White)
+        if board.castling_rights().kingside(Color::White)
             && (white_king_index != 4 || !board.rooks(Color::White).contains(7))
         {
             return Err(
@@ -360,7 +392,7 @@ impl Board {
                 .to_string()
             );
         }
-        if castling_rights.queenside(Color::White)
+        if board.castling_rights().queenside(Color::White)
             && (white_king_index != 4 || !board.rooks(Color::White).contains(0))
         {
             return Err(
@@ -368,7 +400,7 @@ impl Board {
                 .to_string()
             );
         }
-        if castling_rights.kingside(Color::Black)
+        if board.castling_rights().kingside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(63))
         {
             return Err(
@@ -376,7 +408,7 @@ impl Board {
                 .to_string()
             );
         }
-        if castling_rights.queenside(Color::Black)
+        if board.castling_rights().queenside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(56))
         {
             return Err(
@@ -386,18 +418,18 @@ impl Board {
         }
 
         // en passant square is valid
-        if let Some(ep_square) = ep_square {
-            let ep_square = ep_square.index();
-            *board.zobrist_mut() ^= zobrist::en_passant(ep_square);
-            let (source, destination, color) = match ep_square >> 3 {
+        if let Some(en_passant_square) = board.en_passant_square() {
+            let en_passant_index = en_passant_square.index();
+            // compute the source and destination squares and color of the pawn double jump
+            let (source, destination, color) = match en_passant_index >> 3 {
                 2 => {
-                    let source = 1 * 8 + (ep_square & 0b111);
-                    let destination = 3 * 8 + (ep_square & 0b111);
+                    let source = 1 * 8 + (en_passant_index & 0b111);
+                    let destination = 3 * 8 + (en_passant_index & 0b111);
                     (source, destination, Color::Black)
                 }
                 5 => {
-                    let source = 6 * 8 + (ep_square & 0b111);
-                    let destination = 4 * 8 + (ep_square & 0b111);
+                    let source = 6 * 8 + (en_passant_index & 0b111);
+                    let destination = 4 * 8 + (en_passant_index & 0b111);
                     (source, destination, Color::White)
                 }
                 _ => {
@@ -406,9 +438,10 @@ impl Board {
                     );
                 }
             };
-            if active_color != color
+            // validate that the pawn double jump could have occured on the last move
+            if board.side_to_move() != color
                 || board.all_pieces().contains(source)
-                || board.all_pieces().contains(ep_square)
+                || board.all_pieces().contains(en_passant_index)
                 || !board.pawns(color.opposite()).contains(destination)
             {
                 return Err(
@@ -418,15 +451,12 @@ impl Board {
             }
         }
 
-        if (rule50 as u32) > halfmove_number {
-            return Err("rule50 cannot be larger than the halfmove number.".to_string());
-        }
-
         Ok(board)
     }
 
     // public getters
 
+    /// Returns the piece on the given square, if any.
     pub fn piece_at(&self, square: Square) -> Option<Piece> {
         self.piece_at_index(square.index())
     }
@@ -458,6 +488,7 @@ impl Board {
         pieces
     }
 
+    /// Returns the piece on the given square index, if any.
     pub(crate) fn piece_at_index(&self, square: usize) -> Option<Piece> {
         for piece_type in [
             PieceType::Pawn,
@@ -479,6 +510,12 @@ impl Board {
         None
     }
 
+    /// Returns the color of the player whose turn it is to move.
+    pub fn side_to_move(&self) -> Color {
+        self.side_to_move
+    }
+
+    /// Returns the struct containing the castling rights for both sides.
     pub fn castling_rights(&self) -> CastlingRights {
         self.metadata
             .last()
@@ -486,28 +523,23 @@ impl Board {
             .castling_rights
     }
 
-    pub fn ep_square(&self) -> Option<Square> {
+    /// Returns the square that a pawn has just double-jumped over, if any.
+    pub fn en_passant_square(&self) -> Option<Square> {
         self.metadata
             .last()
             .expect("Metadata should always be available.")
-            .ep_square
+            .en_passant_square
     }
 
-    pub fn halfmove_number(&self) -> u32 {
-        self.halfmove_number
-    }
-
-    pub fn active_color(&self) -> Color {
-        self.active_color
-    }
-
-    pub fn rule50(&self) -> u8 {
+    /// Returns the number of halfmoves since the last pawn advance or capture, for the fifty-move rule.
+    pub fn fifty_move_clock(&self) -> u8 {
         self.metadata
             .last()
             .expect("Metadata should always be available.")
-            .rule50
+            .fifty_move_clock
     }
 
+    /// Returns the Zobrist hash of the current board state
     pub fn zobrist(&self) -> u64 {
         self.metadata
             .last()
@@ -515,13 +547,20 @@ impl Board {
             .zobrist
     }
 
+    /// Returns the list of moves that have been made on this board, in order.
+    pub fn moves(&self) -> &[(Move, Option<PieceType>)] {
+        &self.moves
+    }
+
+    /// Returns true if the position is a draw due to threefold repetition, false otherwise.
     pub fn is_threefold_repetition(&self) -> bool {
         self.repetition_count() >= 3
     }
 
+    /// Returns the number of times the current position is recorded in the board's history
     pub fn repetition_count(&self) -> u32 {
         let current_zobrist = self.zobrist();
-        let history_length = (self.rule50() as usize + 1).min(self.metadata.len());
+        let history_length = (self.fifty_move_clock() as usize + 1).min(self.metadata.len());
         self.metadata
             .iter()
             .rev()
@@ -530,6 +569,7 @@ impl Board {
             .count() as u32
     }
 
+    /// Returns true if the position is a draw due to insufficient material, false otherwise.
     pub fn is_insufficient_material(&self) -> bool {
         // Any pawn, rook, or queen means that a checkmate is possible.
         if !(self.pawns(Color::White) | self.pawns(Color::Black)).is_empty()
@@ -568,6 +608,8 @@ impl Board {
         !(has_dark_square_bishop && has_light_square_bishop)
     }
 
+    /// Bitboard gettrs
+
     pub fn all_pieces(&self) -> Bitboard {
         self.colors[0] | self.colors[1]
     }
@@ -602,49 +644,32 @@ impl Board {
 
     // public mutable methods
 
+    /// Makes the given move on the board, without checking legality. Returns the captured piece type, if any.
     pub fn make_move_unchecked(&mut self, mv: Move) -> Option<PieceType> {
         let source = mv.source().index();
         let destination = mv.dest().index();
-        let friendly_color = self.active_color();
+        let friendly_color = self.side_to_move();
         let opponent_color = friendly_color.opposite();
-        self.halfmove_number += 1;
+        let moving_piece = self
+            .piece_at_index(source)
+            .map(|piece| piece.piece_type)
+            .expect("Source square should have a piece.");
+        // Advance the metedata
         self.metadata.push(
             *self
                 .metadata
                 .last()
                 .expect("Metadata should always be available."),
         );
-        let rule50 = self.rule50().saturating_add(1).min(100);
-        *self.rule50_mut() = rule50;
+        *self.fifty_move_clock_mut() = self.fifty_move_clock().saturating_add(1).min(100);
+        let en_passant_square = self.en_passant_square();
         *self.en_passant_square_mut() = None;
         self.flip_color();
-        let captured_piece = match mv.move_type() {
-            MoveType::Regular => {
-                let moving_piece = self
-                    .piece_at_index(source)
-                    .map(|piece| piece.piece_type)
-                    .expect("Source square should have a piece.");
-                self.revoke_castling_rights_for_piece(moving_piece, source);
-                let captured_piece = self
-                    .piece_at_index(destination)
-                    .map(|piece| piece.piece_type);
-                if moving_piece == PieceType::Pawn {
-                    *self.rule50_mut() = 0;
-                    if source.abs_diff(destination) == 16 {
-                        self.put_en_passant((source + destination) / 2);
-                    }
-                }
-                if let Some(captured_piece) = captured_piece {
-                    *self.rule50_mut() = 0;
-                    self.remove_piece(captured_piece, opponent_color, destination);
-                    self.revoke_castling_rights_for_piece(captured_piece, destination);
-                }
-                self.remove_piece(moving_piece, friendly_color, source);
-                self.put_piece(moving_piece, friendly_color, destination);
-                captured_piece
-            }
-            MoveType::Promotion(promoted_to) => {
-                *self.rule50_mut() = 0;
+        // Handle the move
+        let captured_piece = match (moving_piece, mv.promotion()) {
+            // Promotion move
+            (PieceType::Pawn, Some(promoted_to)) => {
+                *self.fifty_move_clock_mut() = 0;
                 let captured_piece = self
                     .piece_at_index(destination)
                     .map(|piece| piece.piece_type);
@@ -656,14 +681,9 @@ impl Board {
                 self.put_piece(promoted_to, friendly_color, destination);
                 captured_piece
             }
-            MoveType::EnPassant(target) => {
-                *self.rule50_mut() = 0;
-                self.remove_piece(PieceType::Pawn, opponent_color, target as usize);
-                self.remove_piece(PieceType::Pawn, friendly_color, source);
-                self.put_piece(PieceType::Pawn, friendly_color, destination);
-                Some(PieceType::Pawn)
-            }
-            MoveType::Castling(kingside) => {
+            // Castling move
+            (PieceType::King, _) if source.abs_diff(destination) == 2 => {
+                let kingside = destination > source;
                 self.set_kingside_castling(friendly_color, false);
                 self.set_queenside_castling(friendly_color, false);
                 let (rook_source, rook_destination) = if kingside {
@@ -677,45 +697,69 @@ impl Board {
                 self.put_piece(PieceType::King, friendly_color, destination);
                 None
             }
+            // En passant capture
+            (PieceType::Pawn, _) if Some(mv.dest()) == en_passant_square => {
+                *self.fifty_move_clock_mut() = 0;
+                let target = source / 8 * 8 + destination % 8;
+                self.remove_piece(PieceType::Pawn, opponent_color, target);
+                self.remove_piece(PieceType::Pawn, friendly_color, source);
+                self.put_piece(PieceType::Pawn, friendly_color, destination);
+                Some(PieceType::Pawn)
+            }
+            // Regular move
+            _ => {
+                self.revoke_castling_rights_for_piece(moving_piece, source);
+                let captured_piece = self
+                    .piece_at_index(destination)
+                    .map(|piece| piece.piece_type);
+                if moving_piece == PieceType::Pawn {
+                    *self.fifty_move_clock_mut() = 0;
+                    if source.abs_diff(destination) == 16 {
+                        self.put_en_passant((source + destination) / 2);
+                    }
+                }
+                if let Some(captured_piece) = captured_piece {
+                    *self.fifty_move_clock_mut() = 0;
+                    self.remove_piece(captured_piece, opponent_color, destination);
+                    self.revoke_castling_rights_for_piece(captured_piece, destination);
+                }
+                self.remove_piece(moving_piece, friendly_color, source);
+                self.put_piece(moving_piece, friendly_color, destination);
+                captured_piece
+            }
         };
         self.moves.push((mv, captured_piece));
         captured_piece
     }
 
+    /// Undoes the last move made on the board, returning it. Panics if no moves have been made.
     pub fn unmake_move(&mut self) -> Move {
         let (mv, captured_piece) = self.moves.pop().expect("Move stack should not be empty.");
         let source = mv.source().index();
         let destination = mv.dest().index();
-        let opponent_color = self.active_color();
+        let opponent_color = self.side_to_move();
         let friendly_color = opponent_color.opposite();
+        let moving_piece = self
+            .piece_at_index(destination)
+            .map(|piece| piece.piece_type)
+            .expect("Destination square should have a piece.");
+        // Revert the metadata. The popped entry already holds the zobrist hash of the
+        // previous state, so only the active color itself still needs restoring.
         self.metadata.pop();
-        self.halfmove_number -= 1;
-        self.flip_color();
-        match mv.move_type() {
-            MoveType::Regular => {
-                let moving_piece = self
-                    .piece_at_index(destination)
-                    .map(|piece| piece.piece_type)
-                    .expect("Destination square should have a piece.");
-                self.remove_piece_no_zobrist(moving_piece, friendly_color, destination);
-                self.put_piece_no_zobrist(moving_piece, friendly_color, source);
-                if let Some(captured_piece) = captured_piece {
-                    self.put_piece_no_zobrist(captured_piece, opponent_color, destination);
-                }
-            }
-            MoveType::Promotion(promoted_to) => {
+        self.side_to_move = self.side_to_move.opposite();
+        // Revert the move
+        match (moving_piece, mv.promotion()) {
+            // Promotion move
+            (_, Some(promoted_to)) => {
                 self.remove_piece_no_zobrist(promoted_to, friendly_color, destination);
                 self.put_piece_no_zobrist(PieceType::Pawn, friendly_color, source);
                 if let Some(captured_piece) = captured_piece {
                     self.put_piece_no_zobrist(captured_piece, opponent_color, destination);
                 }
             }
-            MoveType::EnPassant(target) => {
-                self.remove_piece_no_zobrist(PieceType::Pawn, friendly_color, destination);
-                self.put_piece_no_zobrist(PieceType::Pawn, friendly_color, source);
-                self.put_piece_no_zobrist(PieceType::Pawn, opponent_color, target as usize);
-            }
-            MoveType::Castling(kingside) => {
+            // Castling move
+            (PieceType::King, _) if source.abs_diff(destination) == 2 => {
+                let kingside = destination > source;
                 let (rook_source, rook_destination) = if kingside {
                     (source + 3, source + 1)
                 } else {
@@ -726,18 +770,33 @@ impl Board {
                 self.remove_piece_no_zobrist(PieceType::King, friendly_color, destination);
                 self.put_piece_no_zobrist(PieceType::King, friendly_color, source);
             }
+            // En passant capture
+            (PieceType::Pawn, _) if Some(mv.dest()) == self.en_passant_square() => {
+                let target = source / 8 * 8 + destination % 8;
+                self.remove_piece_no_zobrist(PieceType::Pawn, friendly_color, destination);
+                self.put_piece_no_zobrist(PieceType::Pawn, friendly_color, source);
+                self.put_piece_no_zobrist(PieceType::Pawn, opponent_color, target);
+            }
+            // Regular move
+            _ => {
+                self.remove_piece_no_zobrist(moving_piece, friendly_color, destination);
+                self.put_piece_no_zobrist(moving_piece, friendly_color, source);
+                if let Some(captured_piece) = captured_piece {
+                    self.put_piece_no_zobrist(captured_piece, opponent_color, destination);
+                }
+            }
         }
         mv
     }
 
     // private mutable getters
 
-    fn rule50_mut(&mut self) -> &mut u8 {
+    fn fifty_move_clock_mut(&mut self) -> &mut u8 {
         &mut self
             .metadata
             .last_mut()
             .expect("Metadata should always be available.")
-            .rule50
+            .fifty_move_clock
     }
 
     fn en_passant_square_mut(&mut self) -> &mut Option<Square> {
@@ -745,7 +804,7 @@ impl Board {
             .metadata
             .last_mut()
             .expect("Metadata should always be available.")
-            .ep_square
+            .en_passant_square
     }
 
     fn zobrist_mut(&mut self) -> &mut u64 {
@@ -767,7 +826,7 @@ impl Board {
     // private mutable methods
 
     fn flip_color(&mut self) {
-        self.active_color = self.active_color.opposite();
+        self.side_to_move = self.side_to_move.opposite();
         *self.zobrist_mut() ^= zobrist::color();
     }
 

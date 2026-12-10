@@ -29,7 +29,7 @@ fn freshly_written_rsm_shard_validates() {
 
         // The record decodes back to this position and move. Only the first
         // four FEN fields are compared: the halfmove clock is reconstructed
-        // from rule50, which is all the record stores.
+        // from fifty_move_clock, which is all the record stores.
         let (decoded, decoded_move, _) = record.to_board().expect("record decodes");
         let fen_prefix = |fen: &str| fen.split(' ').take(4).collect::<Vec<_>>().join(" ");
         assert_eq!(fen_prefix(&decoded.to_fen()), fen_prefix(&board.to_fen()));

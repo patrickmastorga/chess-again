@@ -1,5 +1,5 @@
 use crate::bitboard::Bitboard;
-use crate::board::{Board, Color, Move, MoveType, PieceType, Square};
+use crate::board::{Board, Color, Move, PieceType, Square};
 
 pub trait MoveSink {
     fn push(&mut self, mv: Move);
@@ -65,7 +65,7 @@ impl Board {
     }
 
     pub fn in_check(&self) -> bool {
-        let king_index = self.king_index(self.active_color());
+        let king_index = self.king_index(self.side_to_move());
         self.is_attacked_ignore_king(king_index)
     }
 
@@ -112,13 +112,13 @@ impl Board {
         let (num_checks, blocks, pins) = self.calculate_checks_and_pins();
 
         // king moves
-        let king_index = self.king_index(self.active_color());
+        let king_index = self.king_index(self.side_to_move());
         for destination in self.king_moves(king_index).iter_indices() {
             if !self.is_attacked_ignore_king(destination) {
                 moves.push(Move::new(
                     Square::from_index_unchecked(king_index),
                     Square::from_index_unchecked(destination),
-                    MoveType::Regular,
+                    None,
                 ));
             }
         }
@@ -138,7 +138,7 @@ impl Board {
         // castling moves
         if num_checks == 0 {
             let all_pieces = self.all_pieces();
-            if self.castling_rights().kingside(self.active_color())
+            if self.castling_rights().kingside(self.side_to_move())
                 && !all_pieces.contains(king_index + 1)
                 && !all_pieces.contains(king_index + 2)
                 && !self.is_attacked_ignore_king(king_index + 1)
@@ -147,10 +147,10 @@ impl Board {
                 moves.push(Move::new(
                     Square::from_index_unchecked(king_index),
                     Square::from_index_unchecked(king_index + 2),
-                    MoveType::Castling(true),
+                    None,
                 ));
             }
-            if self.castling_rights().queenside(self.active_color())
+            if self.castling_rights().queenside(self.side_to_move())
                 && !all_pieces.contains(king_index - 1)
                 && !all_pieces.contains(king_index - 2)
                 && !all_pieces.contains(king_index - 3)
@@ -160,13 +160,13 @@ impl Board {
                 moves.push(Move::new(
                     Square::from_index_unchecked(king_index),
                     Square::from_index_unchecked(king_index - 2),
-                    MoveType::Castling(false),
+                    None,
                 ));
             }
         }
 
         // pawn moves
-        for source in self.pawns(self.active_color()).iter_indices() {
+        for source in self.pawns(self.side_to_move()).iter_indices() {
             let destinations =
                 pins.restrict_moves(source, self.pawn_moves(source) & legal_destinations);
             for destination in destinations.iter_indices() {
@@ -176,113 +176,113 @@ impl Board {
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
                         Square::from_index_unchecked(destination),
-                        MoveType::Promotion(PieceType::Knight),
+                        Some(PieceType::Knight),
                     ));
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
                         Square::from_index_unchecked(destination),
-                        MoveType::Promotion(PieceType::Bishop),
+                        Some(PieceType::Bishop),
                     ));
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
                         Square::from_index_unchecked(destination),
-                        MoveType::Promotion(PieceType::Rook),
+                        Some(PieceType::Rook),
                     ));
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
                         Square::from_index_unchecked(destination),
-                        MoveType::Promotion(PieceType::Queen),
+                        Some(PieceType::Queen),
                     ));
                 } else {
                     // regular pawn move
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
                         Square::from_index_unchecked(destination),
-                        MoveType::Regular,
+                        None,
                     ));
                 }
             }
         }
 
         // en passant moves
-        if let Some(ep_square) = self.ep_square() {
-            let ep_square = ep_square.index();
-            let sources = BITBOARDS.pawn_attacks[1 - self.active_color() as usize][ep_square]
-                & self.pawns(self.active_color());
+        if let Some(en_passant_square) = self.en_passant_square() {
+            let en_passant_index = en_passant_square.index();
+            let sources = BITBOARDS.pawn_attacks[1 - self.side_to_move() as usize]
+                [en_passant_index]
+                & self.pawns(self.side_to_move());
             for source in sources.iter_indices() {
-                if self.en_passant_legal(source, ep_square, legal_destinations, &pins) {
-                    let target = (source & 0b111000) | (ep_square & 0b111);
+                if self.is_en_passant_legal(source, en_passant_index, legal_destinations, &pins) {
                     moves.push(Move::new(
                         Square::from_index_unchecked(source),
-                        Square::from_index_unchecked(ep_square),
-                        MoveType::EnPassant(target as u8),
+                        Square::from_index_unchecked(en_passant_index),
+                        None,
                     ));
                 }
             }
         }
 
         // knight moves
-        for source in self.knights(self.active_color()).iter_indices() {
+        for source in self.knights(self.side_to_move()).iter_indices() {
             let destinations =
                 pins.restrict_moves(source, self.knight_moves(source) & legal_destinations);
             for destination in destinations.iter_indices() {
                 moves.push(Move::new(
                     Square::from_index_unchecked(source),
                     Square::from_index_unchecked(destination),
-                    MoveType::Regular,
+                    None,
                 ));
             }
         }
 
         // bishop moves
-        for source in self.bishops(self.active_color()).iter_indices() {
+        for source in self.bishops(self.side_to_move()).iter_indices() {
             let destinations =
                 pins.restrict_moves(source, self.bishop_moves(source) & legal_destinations);
             for destination in destinations.iter_indices() {
                 moves.push(Move::new(
                     Square::from_index_unchecked(source),
                     Square::from_index_unchecked(destination),
-                    MoveType::Regular,
+                    None,
                 ));
             }
         }
 
         // rook moves
-        for source in self.rooks(self.active_color()).iter_indices() {
+        for source in self.rooks(self.side_to_move()).iter_indices() {
             let destinations =
                 pins.restrict_moves(source, self.rook_moves(source) & legal_destinations);
             for destination in destinations.iter_indices() {
                 moves.push(Move::new(
                     Square::from_index_unchecked(source),
                     Square::from_index_unchecked(destination),
-                    MoveType::Regular,
+                    None,
                 ));
             }
         }
 
         // queen moves
-        for source in self.queens(self.active_color()).iter_indices() {
+        for source in self.queens(self.side_to_move()).iter_indices() {
             let destinations =
                 pins.restrict_moves(source, self.queen_moves(source) & legal_destinations);
             for destination in destinations.iter_indices() {
                 moves.push(Move::new(
                     Square::from_index_unchecked(source),
                     Square::from_index_unchecked(destination),
-                    MoveType::Regular,
+                    None,
                 ));
             }
         }
     }
 
     fn calculate_checks_and_pins(&self) -> (usize, Bitboard, Pins) {
-        let opponent = self.active_color().opposite();
+        let opponent = self.side_to_move().opposite();
         let enemy_pawns = self.pawns(opponent);
         let enemy_knights = self.knights(opponent);
         let diagonal_attackers = self.bishops(opponent) | self.queens(opponent);
         let straight_attackers = self.rooks(opponent) | self.queens(opponent);
-        let king_index = self.king_index(self.active_color());
+        let king_index = self.king_index(self.side_to_move());
         let all_pieces = self.all_pieces();
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
 
         let mut num_checks: usize = 0;
         let mut blocks = Bitboard::EMPTY;
@@ -401,7 +401,7 @@ impl Board {
         }
 
         let pawn_attackers =
-            BITBOARDS.pawn_attacks[self.active_color() as usize][king_index] & enemy_pawns;
+            BITBOARDS.pawn_attacks[self.side_to_move() as usize][king_index] & enemy_pawns;
         if pawn_attackers != Bitboard::EMPTY {
             num_checks += 1;
             blocks |= pawn_attackers;
@@ -410,15 +410,15 @@ impl Board {
     }
 
     fn is_attacked_ignore_king(&self, square: usize) -> bool {
-        let opponent = self.active_color().opposite();
+        let opponent = self.side_to_move().opposite();
         let enemy_pawns = self.pawns(opponent);
         let enemy_knights = self.knights(opponent);
         let enemy_kings = self.kings(opponent);
         let diagonal_attackers = self.bishops(opponent) | self.queens(opponent);
         let straight_attackers = self.rooks(opponent) | self.queens(opponent);
-        let occupancy = self.all_pieces() & !self.kings(self.active_color());
+        let occupancy = self.all_pieces() & !self.kings(self.side_to_move());
 
-        !(BITBOARDS.pawn_attacks[self.active_color() as usize][square] & enemy_pawns).is_empty()
+        !(BITBOARDS.pawn_attacks[self.side_to_move() as usize][square] & enemy_pawns).is_empty()
             || !(BITBOARDS.knight_attacks[square] & enemy_knights).is_empty()
             || !(BITBOARDS.king_attacks[square] & enemy_kings).is_empty()
             || !(bishop_attacks(square, occupancy) & diagonal_attackers).is_empty()
@@ -427,74 +427,74 @@ impl Board {
 
     fn pawn_moves(&self, square: usize) -> Bitboard {
         let all_pieces = self.all_pieces();
-        let mut pawn_sliding_moves = BITBOARDS.pawn_moves[self.active_color() as usize][square];
+        let mut pawn_sliding_moves = BITBOARDS.pawn_moves[self.side_to_move() as usize][square];
         pawn_sliding_moves &= !all_pieces;
         if !pawn_sliding_moves.is_empty() {
             let pawn_double_move =
-                BITBOARDS.pawn_double_moves[self.active_color() as usize][square];
+                BITBOARDS.pawn_double_moves[self.side_to_move() as usize][square];
             pawn_sliding_moves |= pawn_double_move & !all_pieces;
         }
 
-        let opponent = self.active_color().opposite();
+        let opponent = self.side_to_move().opposite();
         let enemy_pieces = self.pieces_of_color(opponent);
-        let pawn_attacks = BITBOARDS.pawn_attacks[self.active_color() as usize][square];
+        let pawn_attacks = BITBOARDS.pawn_attacks[self.side_to_move() as usize][square];
         pawn_sliding_moves | (pawn_attacks & enemy_pieces)
     }
 
     fn knight_moves(&self, square: usize) -> Bitboard {
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
         let knight_attacks = BITBOARDS.knight_attacks[square];
         knight_attacks & !friendly_pieces
     }
 
     fn bishop_moves(&self, square: usize) -> Bitboard {
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
         let all_pieces = self.all_pieces();
         let bishop_attacks = bishop_attacks(square, all_pieces);
         bishop_attacks & !friendly_pieces
     }
 
     fn rook_moves(&self, square: usize) -> Bitboard {
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
         let all_pieces = self.all_pieces();
         let rook_attacks = rook_attacks(square, all_pieces);
         rook_attacks & !friendly_pieces
     }
 
     fn queen_moves(&self, square: usize) -> Bitboard {
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
         let all_pieces = self.all_pieces();
         let queen_attacks = rook_attacks(square, all_pieces) | bishop_attacks(square, all_pieces);
         queen_attacks & !friendly_pieces
     }
 
     fn king_moves(&self, square: usize) -> Bitboard {
-        let friendly_pieces = self.pieces_of_color(self.active_color());
+        let friendly_pieces = self.pieces_of_color(self.side_to_move());
         BITBOARDS.king_attacks[square] & !friendly_pieces
     }
 
-    fn en_passant_legal(
+    fn is_en_passant_legal(
         &self,
         source: usize,
-        ep_square: usize,
+        en_passant_index: usize,
         legal_destinations: Bitboard,
         pins: &Pins,
     ) -> bool {
-        let king_index = self.king_index(self.active_color());
-        let target = (source & 0b111000) | (ep_square & 0b111);
-        if (!legal_destinations.contains(ep_square) && !legal_destinations.contains(target))
+        let king_index = self.king_index(self.side_to_move());
+        let target = (source & 0b111000) | (en_passant_index & 0b111);
+        if (!legal_destinations.contains(en_passant_index) && !legal_destinations.contains(target))
             || pins
-                .restrict_moves(source, Bitboard::from_square(ep_square))
+                .restrict_moves(source, Bitboard::from_square(en_passant_index))
                 .is_empty()
         {
             return false;
         }
-        let opponent = self.active_color().opposite();
+        let opponent = self.side_to_move().opposite();
         let diagonal_attackers = self.bishops(opponent) | self.queens(opponent);
         let straight_attackers = self.rooks(opponent) | self.queens(opponent);
         let occupancy = self
             .all_pieces()
-            .with_set(ep_square)
+            .with_set(en_passant_index)
             .with_clear(source)
             .with_clear(target);
         (bishop_attacks(king_index, occupancy) & diagonal_attackers).is_empty()

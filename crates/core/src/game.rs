@@ -1,6 +1,6 @@
 use chrono::Local;
 
-use crate::board::{Board, Color, Move, MoveType, PieceType, Square};
+use crate::board::{Board, Color, Move, PieceType, Square};
 use crate::fen::STARTING_FEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,12 +187,11 @@ impl Game {
         }
         pgn.push('\n');
 
-        let starting_halfmove = self
-            .board
-            .halfmove_number()
-            .saturating_sub(self.san_moves.len() as u32);
-        let mut move_number = starting_halfmove / 2 + 1;
-        let white_to_move = starting_halfmove % 2 == 0;
+        let mut move_number = 1;
+        let white_to_move = match self.board.side_to_move() {
+            Color::White => self.san_moves.len() % 2 == 0,
+            Color::Black => self.san_moves.len() % 2 == 1,
+        };
         if !white_to_move && !self.san_moves.is_empty() {
             pgn.push_str(&format!("{move_number}... "));
         }
@@ -218,7 +217,7 @@ impl Game {
         self.legal_moves = self.board.legal_moves();
         if self.legal_moves.is_empty() {
             if self.board.in_check() {
-                self.result = Some(match self.board.active_color() {
+                self.result = Some(match self.board.side_to_move() {
                     Color::White => GameResult::BlackWin,
                     Color::Black => GameResult::WhiteWin,
                 });
@@ -239,19 +238,31 @@ impl Move {
         }
         san = san.trim_end_matches(['+', '#']);
 
-        if san == "O-O" || san == "0-0" {
-            return unique_legal_move(
-                board,
-                |mv| matches!(mv.move_type(), MoveType::Castling(true)),
-                san,
+        // Castling is the one move whose destination follows from the board alone,
+        // so it can be constructed directly. Legality decides whether it is allowed.
+        if let Some(kingside) = match san {
+            "O-O" | "0-0" => Some(true),
+            "O-O-O" | "0-0-0" => Some(false),
+            _ => None,
+        } {
+            let king_index = board
+                .kings(board.side_to_move())
+                .lsb_index()
+                .expect("King should always be on the board.");
+            let destination = if kingside {
+                king_index + 2
+            } else {
+                king_index - 2
+            };
+            let mv = Move::new(
+                Square::from_index_unchecked(king_index),
+                Square::from_index_unchecked(destination),
+                None,
             );
-        }
-        if san == "O-O-O" || san == "0-0-0" {
-            return unique_legal_move(
-                board,
-                |mv| matches!(mv.move_type(), MoveType::Castling(false)),
-                san,
-            );
+            return match board.legal_moves().contains(&mv) {
+                true => Ok(mv),
+                false => Err(format!("Invalid or illegal SAN move: {san}")),
+            };
         }
 
         // parse an optional promotion suffix, e.g. "e8=Q".
@@ -306,101 +317,107 @@ impl Move {
         let mut from_rank = None;
         for &b in &bytes[index..] {
             match b {
-                b'x' => {} // capture marker; legality is checked against legal moves
+                b'x' => {} // capture marker; it carries no information we need
                 b'a'..=b'h' if from_file.is_none() => from_file = Some(b - b'a'),
                 b'1'..=b'8' if from_rank.is_none() => from_rank = Some(b - b'1'),
                 _ => return Err(format!("Invalid SAN move: {san}")),
             }
         }
 
-        unique_legal_move(
-            board,
-            |mv| {
-                mv.dest() == to
-                    && match (mv.move_type(), promotion) {
-                        (MoveType::Promotion(p), Some(expected)) => p == expected,
-                        (MoveType::Promotion(_), None) => false,
-                        (_, Some(_)) => false,
-                        _ => true,
-                    }
-                    && from_file.is_none_or(|f| mv.source().file() == f)
-                    && from_rank.is_none_or(|r| mv.source().rank() == r)
-                    && board
-                        .piece_at(mv.source())
-                        .is_some_and(|piece| piece.piece_type == piece_type)
-            },
-            san,
-        )
+        // Every legal move of this piece type reaching this square, before the
+        // disambiguation in the SAN is applied.
+        let candidates: Vec<Move> = movers_to(board, piece_type, to)
+            .into_iter()
+            .filter(|mv| mv.promotion() == promotion)
+            .filter(|mv| from_file.is_none_or(|f| mv.source().file() == f))
+            .filter(|mv| from_rank.is_none_or(|r| mv.source().rank() == r))
+            .collect();
+
+        match candidates.as_slice() {
+            [mv] => Ok(*mv),
+            [] => Err(format!("Invalid or illegal SAN move: {san}")),
+            _ => Err(format!("Ambiguous SAN move: {san}")),
+        }
     }
 
     // ignores check annotations
     pub fn to_san(&self, board: &Board) -> Result<String, String> {
-        let legal_moves = board.legal_moves();
-        if !legal_moves.contains(self) {
+        if !board.legal_moves().contains(self) {
             return Err(format!("Illegal move: {self}"));
         }
 
-        let piece = board
+        let piece_type = board
             .piece_at(self.source())
-            .expect("There must be a piece here.");
-        let piece_type = piece.piece_type;
+            .expect("There must be a piece here.")
+            .piece_type;
+        let capture = board
+            .piece_at(self.dest())
+            .is_some_and(|piece| piece.color != board.side_to_move());
 
-        match self.move_type() {
-            MoveType::Castling(true) => Ok("O-O".to_string()),
-            MoveType::Castling(false) => Ok("O-O-O".to_string()),
-            _ => {
-                let capture = match self.move_type() {
-                    MoveType::EnPassant(_) => true,
-                    _ => board.piece_at(self.dest()).is_some(),
-                };
-                let destination = self.dest().algebraic();
-                let mut notation = String::new();
-
-                if piece_type != PieceType::Pawn {
-                    notation.push(piece_letter(piece_type));
-
-                    let alternatives: Vec<Move> = legal_moves
-                        .into_iter()
-                        .filter(|mv| {
-                            mv.dest() == self.dest()
-                                && mv.source() != self.source()
-                                && board
-                                    .piece_at(mv.source())
-                                    .expect("There must be a piece here.")
-                                    == piece
-                        })
-                        .collect();
-                    if !alternatives.is_empty() {
-                        let same_file = alternatives
-                            .iter()
-                            .any(|mv| mv.source().file() == self.source().file());
-                        let same_rank = alternatives
-                            .iter()
-                            .any(|mv| mv.source().rank() == self.source().rank());
-                        if !same_file {
-                            notation.push((b'a' + self.source().file()) as char);
-                        } else if !same_rank {
-                            notation.push((b'1' + self.source().rank()) as char);
-                        } else {
-                            notation.push_str(&self.source().algebraic());
-                        }
-                    }
-                } else if capture {
-                    notation.push((b'a' + self.source().file()) as char);
-                }
-
-                if capture {
-                    notation.push('x');
-                }
-                notation.push_str(&destination);
-                if let MoveType::Promotion(promoted_to) = self.move_type() {
-                    notation.push('=');
-                    notation.push(piece_letter(promoted_to));
-                }
-                Ok(notation)
+        // The king moving two squares is castling, and nothing else.
+        if piece_type == PieceType::King && self.source().index().abs_diff(self.dest().index()) == 2
+        {
+            return Ok(match self.dest().index() > self.source().index() {
+                true => "O-O",
+                false => "O-O-O",
             }
+            .to_string());
         }
+
+        let mut notation = String::new();
+
+        if piece_type != PieceType::Pawn {
+            notation.push(piece_letter(piece_type));
+
+            // Only the moves of the same piece type reaching the same square compete for
+            // the source square, so they are what disambiguation must distinguish.
+            let alternatives: Vec<Move> = movers_to(board, piece_type, self.dest())
+                .into_iter()
+                .filter(|mv| mv.source() != self.source())
+                .collect();
+            if !alternatives.is_empty() {
+                let same_file = alternatives
+                    .iter()
+                    .any(|mv| mv.source().file() == self.source().file());
+                let same_rank = alternatives
+                    .iter()
+                    .any(|mv| mv.source().rank() == self.source().rank());
+                if !same_file {
+                    notation.push((b'a' + self.source().file()) as char);
+                } else if !same_rank {
+                    notation.push((b'1' + self.source().rank()) as char);
+                } else {
+                    notation.push_str(&self.source().algebraic());
+                }
+            }
+        } else if capture {
+            notation.push((b'a' + self.source().file()) as char);
+        }
+
+        if capture {
+            notation.push('x');
+        }
+        notation.push_str(&self.dest().algebraic());
+        if let Some(promoted_to) = self.promotion() {
+            notation.push('=');
+            notation.push(piece_letter(promoted_to));
+        }
+        Ok(notation)
     }
+}
+
+/// Every legal move of `piece_type` that arrives on `dest`.
+fn movers_to(board: &Board, piece_type: PieceType, dest: Square) -> Vec<Move> {
+    board
+        .legal_moves()
+        .into_iter()
+        .filter(|mv| mv.dest() == dest)
+        .filter(|mv| {
+            board
+                .piece_at(mv.source())
+                .is_some_and(|piece| piece.piece_type == piece_type)
+        })
+        .collect()
 }
 
 const fn piece_letter(piece_type: PieceType) -> char {
@@ -428,18 +445,4 @@ fn escape_pgn_value(value: &str) -> String {
     // PGN tag values are quoted strings. Escape the two characters that can
     // otherwise change the meaning of the value or terminate the string.
     value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn unique_legal_move<F>(board: &Board, mut predicate: F, san: &str) -> Result<Move, String>
-where
-    F: FnMut(&Move) -> bool,
-{
-    let mut matching_move = None;
-    for mv in board.legal_moves().iter().filter(|mv| predicate(mv)) {
-        if matching_move.is_some() {
-            return Err(format!("Ambiguous SAN move: {san}"));
-        }
-        matching_move = Some(*mv);
-    }
-    matching_move.ok_or_else(|| format!("Invalid or illegal SAN move: {san}"))
 }

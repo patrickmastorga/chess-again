@@ -15,6 +15,7 @@ use crate::read::read_chunk;
 const CHUNK_SIZE: usize = 4_194_304;
 const RECORD_BUFFER_CAPACITY: usize = CHUNK_SIZE >> 2;
 
+/// Configuration for the dataset parsing and shard writing process.
 pub struct Config {
     pub inputs: Vec<PathBuf>,
     pub out_dir: PathBuf,
@@ -61,6 +62,7 @@ impl std::fmt::Display for Config {
     }
 }
 
+/// Represents a zstd compressed shard of the dataset being written to disk.
 struct Shard {
     encoder: Encoder<'static, File>,
     tmp_path: PathBuf,
@@ -69,6 +71,10 @@ struct Shard {
 }
 
 impl Shard {
+    /// Creates a new shard with the given path and compression level.
+    ///
+    /// The shard is initially written to a temporary file and will be renamed
+    /// to the final path upon closing.
     fn new(path: PathBuf, compression_level: i32) -> Result<Self> {
         let tmp_path = path.with_extension("zstd.tmp");
         let file = File::create(&tmp_path).with_context(|| {
@@ -87,6 +93,7 @@ impl Shard {
         })
     }
 
+    /// Writes data to the shard, updating its size.
     fn write(&mut self, data: &[u8]) -> Result<()> {
         self.encoder.write_all(data).with_context(|| {
             format!(
@@ -98,6 +105,8 @@ impl Shard {
         Ok(())
     }
 
+    /// Closes the shard, finalizing the write and renaming the temporary file to the final path.
+    /// Returns the final path and the total size of the shard.
     fn close(self) -> Result<(PathBuf, u64)> {
         self.encoder.finish().with_context(|| {
             format!("failed to finish writing shard {}", self.tmp_path.display())
@@ -114,6 +123,7 @@ impl Shard {
     }
 }
 
+/// Runs the dataset parsing and shard writing process according to the given configuration.
 pub fn run(cfg: Config) -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("Failed to create output directory: {:?}", cfg.out_dir))?;
@@ -164,6 +174,7 @@ pub fn run(cfg: Config) -> Result<()> {
     })
 }
 
+/// Decompresses the input files into chunks of text, aware of game boundaries.
 fn run_decompressor(inputs: &[PathBuf], chunk_tx: Sender<String>) -> Result<()> {
     for input in inputs {
         let name = input.display().to_string();
@@ -218,6 +229,7 @@ fn send_chunk(tx: &Sender<String>, bytes: Vec<u8>) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("workers disconnected before input was exhausted"))
 }
 
+/// Processes chunks of decompressed text, parsing games and sending encoded records to the buffer.
 fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>) -> Result<u64> {
     let mut games = 0u64;
 
@@ -255,6 +267,7 @@ fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>)
     Ok(games)
 }
 
+/// Returns `true` if the game meets the filtering criteria specified in the configuration.
 fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
     // Only the eval parser needs evaluation annotations; the plain parser
     // tolerates their absence (and their presence).
@@ -298,10 +311,8 @@ fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
     )
 }
 
-/// Parses any lichess movetext, extracting every SAN move and the result.
-///
-/// Unlike [`parse_movetext_eval`] this does not require evaluation
-/// annotations, so it also accepts games that only carry clock comments.
+/// Parses a lichess movetext, encoding each move into `RecordRSM` and appending to `records`.
+/// Returns an error if the movetext is invalid or contains unexpected formatting.
 fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
     let mut board = Board::starting();
 
@@ -352,6 +363,8 @@ fn strip_comments(movetext: &str) -> String {
     out
 }
 
+/// Parses a lichess movetext with evaluations, encoding each move into `RecordERSM` and appending to `records`.
+/// Returns an error if the movetext is invalid or contains unexpected formatting.
 fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
     let mut board = Board::starting();
 
@@ -407,6 +420,7 @@ fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), Stri
     Ok(())
 }
 
+/// Writes the encoded records to shard files according to the configuration.
 fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
     let mut shard: Option<Shard> = None;
     let mut shard_index = 0u64;

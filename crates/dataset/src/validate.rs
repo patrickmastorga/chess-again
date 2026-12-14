@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, bounded};
 
 use crate::dataloader::read_manifest;
-use crate::encode::DecodeableFixedSize;
+use crate::encode::{DecodeableFixedSize, RecordError};
 use crate::read::read_chunk;
 
 /// Records decoded per chunk. Each chunk becomes one worker job.
@@ -35,7 +35,7 @@ pub struct DecodeError {
     pub shard: PathBuf,
     /// Index of the record within its shard.
     pub record_index: usize,
-    pub message: String,
+    pub error: RecordError,
 }
 
 /// One shard whose record count disagrees with the manifest.
@@ -86,7 +86,7 @@ impl Display for ValidationReport {
                 "{} record {}: {}",
                 error.shard.display(),
                 error.record_index,
-                error.message
+                error.error
             )?;
         }
         if self.errors.len() == MAX_SAMPLES {
@@ -157,7 +157,11 @@ where
     report.count_mismatches = count_mismatches;
 
     report.errors.sort_by(|a, b| {
-        (&a.shard, a.record_index, &a.message).cmp(&(&b.shard, b.record_index, &b.message))
+        (&a.shard, a.record_index, a.error.to_string()).cmp(&(
+            &b.shard,
+            b.record_index,
+            b.error.to_string(),
+        ))
     });
     report.errors.truncate(MAX_SAMPLES);
 
@@ -260,13 +264,13 @@ where
 
     while let Ok(chunk) = receiver.recv() {
         for (offset, record) in chunk.records.iter().enumerate() {
-            if let Err(message) = record.validate() {
+            if let Err(error) = record.validate() {
                 decode_errors += 1;
                 if decode_error_samples.len() < MAX_SAMPLES {
                     decode_error_samples.push(DecodeError {
                         shard: chunk.shard.clone(),
                         record_index: chunk.first_record + offset,
-                        message,
+                        error,
                     });
                 }
             }

@@ -1,20 +1,89 @@
-use chess_again_core::{Board, CastlingRights, Color, GameResult, Move, Piece, PieceType, Square};
+use chess_again_core::{
+    Board, BoardError, CastlingRights, Color, GameResult, Move, Piece, PieceType, Square,
+};
 
 pub const RECORD_RSM_SIZE: usize = 36;
 pub const RECORD_ERSM_SIZE: usize = 37;
 
-/// Number of from/to policy indices: one per `source * 64 + dest` pair.
-pub const N_NON_PROMOTION_MOVE_INDICES: usize = 64 * 64;
-/// Number of promotion policy indices: one per promotion cell and piece.
-pub const N_PROMOTION_MOVE_INDICES: usize = 8 * 8 * 4;
-/// Size of the flattened policy vector the model predicts: every from-to pair
-pub const N_MOVE_INDICES: usize = N_NON_PROMOTION_MOVE_INDICES + N_PROMOTION_MOVE_INDICES;
+/// Number of from/to move codes: one per `source * 64 + dest` pair.
+pub const N_QUIET_MOVE_CODES: usize = 64 * 64;
+/// Number of promotion move codes: one per promotion cell and piece.
+pub const N_PROMOTION_MOVE_CODES: usize = 8 * 8 * 4;
+/// Total number of move codes a record can store.
+pub const N_MOVE_CODES: usize = N_QUIET_MOVE_CODES + N_PROMOTION_MOVE_CODES;
+
+/// Why a record's bytes could not be read as a well-formed position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BytesError {
+    /// A packed field held a value with no meaning in the format.
+    InvalidField { field: &'static str, value: u8 },
+    /// The record's move does not fit the move code space.
+    MoveIndexOutOfRange { index: usize },
+}
+
+impl std::fmt::Display for BytesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidField { field, value } => {
+                write!(f, "invalid {field}: {value}")
+            }
+            Self::MoveIndexOutOfRange { index } => {
+                write!(f, "move code out of range: {index}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BytesError {}
+
+/// Why a record could not be turned back into a position.
+#[derive(Debug, Clone)]
+pub enum RecordError {
+    /// The record is malformed at the byte level.
+    Bytes(BytesError),
+    /// The bytes are well-formed but do not describe a legal position.
+    IllegalPosition(BoardError),
+    /// The record decoded, but not with the orientation the format promises.
+    NotNormalized,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bytes(error) => error.fmt(f),
+            Self::IllegalPosition(error) => write!(f, "illegal position: {error}"),
+            Self::NotNormalized => write!(f, "decoded board does not have White to move"),
+        }
+    }
+}
+
+impl std::error::Error for RecordError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bytes(error) => Some(error),
+            Self::IllegalPosition(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<BytesError> for RecordError {
+    fn from(error: BytesError) -> Self {
+        Self::Bytes(error)
+    }
+}
+
+impl From<BoardError> for RecordError {
+    fn from(error: BoardError) -> Self {
+        Self::IllegalPosition(error)
+    }
+}
 
 /// A type that can be decoded from a string of bytes.
 pub trait Decodeable: Sized {
     /// Maximum number of bytes the type occupies when encoded.
     const MAX_SIZE: usize;
-    
+
     /// Reads up to `max` values of this type from the beginning of the given byte slice,
     /// returning a vector of the values and the number of bytes read.
     fn read_from_bytes(bytes: &[u8], max: usize) -> Result<(Vec<Self>, usize), String>;
@@ -29,8 +98,8 @@ pub trait DecodeableFixedSize: Sized {
     fn from_bytes(bytes: &[u8]) -> Self;
 
     /// Fully decodes the record and checks the invariants a valid record must
-    /// hold, returning a message describing the first violation.
-    fn validate(&self) -> Result<(), String>;
+    /// hold, returning the first violation.
+    fn validate(&self) -> Result<(), RecordError>;
 }
 
 impl<T: DecodeableFixedSize> Decodeable for T {
@@ -53,7 +122,7 @@ impl<T: DecodeableFixedSize> Decodeable for T {
 /// 32 bytes position data + en passant
 /// 1 byte (1b side to move + 7b fifty_move_clock)
 /// 1 byte (4b castling rights + 2b repetition flags + 2b result)
-/// 2 bytes next move, storing the flattened policy index (13 bits used)
+/// 2 bytes next move, storing its move code (13 bits used)
 /// Total: 36 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordRSM {
@@ -138,7 +207,7 @@ impl RecordRSM {
     }
 
     /// Decodes the record unnormalized: the side to move is restored.
-    pub fn decode(&self) -> Result<RecordRSMDecodeResult, String> {
+    pub fn decode(&self) -> Result<RecordRSMDecodeResult, BytesError> {
         self._decode(true)
     }
 
@@ -156,7 +225,7 @@ impl RecordRSM {
         )
     }
 
-    pub fn to_board(&self) -> Result<(Board, Move, GameResult), String> {
+    pub fn to_board(&self) -> Result<(Board, Move, GameResult), RecordError> {
         let decoded = self.decode()?;
         Ok((
             Board::new(
@@ -165,15 +234,14 @@ impl RecordRSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )
-            .map_err(|error| error.to_string())?,
+            )?,
             decoded.next_move,
             decoded.result,
         ))
     }
 
     // decodes the position, while keeping it normalized (white is to move)
-    pub fn to_board_force_white(&self) -> Result<(Board, Color, Move, GameResult), String> {
+    pub fn to_board_force_white(&self) -> Result<(Board, Color, Move, GameResult), RecordError> {
         let decoded = self._decode(false)?;
         Ok((
             Board::new(
@@ -186,15 +254,14 @@ impl RecordRSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )
-            .map_err(|error| error.to_string())?,
+            )?,
             decoded.side_to_move,
             decoded.next_move,
             decoded.result,
         ))
     }
 
-    fn _decode(&self, unnormalize: bool) -> Result<RecordRSMDecodeResult, String> {
+    fn _decode(&self, unnormalize: bool) -> Result<RecordRSMDecodeResult, BytesError> {
         let bytes = self.bytes;
         let side_to_move = if bytes[32] >> 7 == 1 {
             Color::Black
@@ -203,6 +270,7 @@ impl RecordRSM {
         };
 
         if unnormalize && side_to_move == Color::Black {
+            // Flip the perspective of the board to normalize it to White's turn
             let mut pieces = Vec::new();
             let mut en_passant_square = None;
             for i in 0..32 {
@@ -224,7 +292,12 @@ impl RecordRSM {
                 0 => GameResult::BlackWin,
                 1 => GameResult::Draw,
                 2 => GameResult::WhiteWin,
-                result => return Err(format!("invalid result value: {result}")),
+                result => {
+                    return Err(BytesError::InvalidField {
+                        field: "result",
+                        value: result,
+                    });
+                }
             };
             let next_move =
                 decode_move(u16::from_le_bytes([bytes[34], bytes[35]]) as usize)?.mirrored();
@@ -239,6 +312,7 @@ impl RecordRSM {
                 result,
             })
         } else {
+            // No need to flip the perspective
             let mut pieces = Vec::new();
             let mut en_passant_square = None;
             for i in 0..32 {
@@ -259,7 +333,12 @@ impl RecordRSM {
                 0 => GameResult::WhiteWin,
                 1 => GameResult::Draw,
                 2 => GameResult::BlackWin,
-                result => return Err(format!("invalid result value: {result}")),
+                result => {
+                    return Err(BytesError::InvalidField {
+                        field: "result",
+                        value: result,
+                    });
+                }
             };
             let next_move = decode_move(u16::from_le_bytes([bytes[34], bytes[35]]) as usize)?;
             Ok(RecordRSMDecodeResult {
@@ -285,14 +364,14 @@ impl DecodeableFixedSize for RecordRSM {
         Self { bytes: record }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), RecordError> {
         // Full decode: every field must survive the round trip.
         self.decode()?;
         // And the record must decode to a position with White to move, which
         // is the normalization the encoder promises.
         let (board, ..) = self.to_board_force_white()?;
         if board.side_to_move() != Color::White {
-            return Err("decoded board does not have White to move".to_string());
+            return Err(RecordError::NotNormalized);
         }
         Ok(())
     }
@@ -361,7 +440,7 @@ impl RecordERSM {
     }
 
     /// Decodes the record unnormalized: the side to move is restored.
-    pub fn decode(&self) -> Result<RecordERSMDecodeResult, String> {
+    pub fn decode(&self) -> Result<RecordERSMDecodeResult, BytesError> {
         self._decode(true)
     }
 
@@ -380,7 +459,7 @@ impl RecordERSM {
         )
     }
 
-    pub fn to_board(&self) -> Result<(Board, Move, f32, GameResult), String> {
+    pub fn to_board(&self) -> Result<(Board, Move, f32, GameResult), RecordError> {
         let decoded = self.decode()?;
         Ok((
             Board::new(
@@ -389,8 +468,7 @@ impl RecordERSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )
-            .map_err(|error| error.to_string())?,
+            )?,
             decoded.next_move,
             decoded.eval,
             decoded.result,
@@ -398,7 +476,9 @@ impl RecordERSM {
     }
 
     // decodes the position, while keeping it normalized (white is to move)
-    pub fn to_board_force_white(&self) -> Result<(Board, Color, Move, f32, GameResult), String> {
+    pub fn to_board_force_white(
+        &self,
+    ) -> Result<(Board, Color, Move, f32, GameResult), RecordError> {
         let decoded = self._decode(false)?;
         Ok((
             Board::new(
@@ -410,8 +490,7 @@ impl RecordERSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )
-            .map_err(|error| error.to_string())?,
+            )?,
             decoded.side_to_move,
             decoded.next_move,
             decoded.eval,
@@ -419,7 +498,7 @@ impl RecordERSM {
         ))
     }
 
-    fn _decode(&self, unnormalize: bool) -> Result<RecordERSMDecodeResult, String> {
+    fn _decode(&self, unnormalize: bool) -> Result<RecordERSMDecodeResult, BytesError> {
         let decoded = self.rsm()._decode(unnormalize)?;
         let eval = decode_eval(self.bytes[RECORD_RSM_SIZE]);
         Ok(RecordERSMDecodeResult {
@@ -448,11 +527,11 @@ impl DecodeableFixedSize for RecordERSM {
         Self { bytes: record }
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), RecordError> {
         self.decode()?;
         let (board, ..) = self.to_board_force_white()?;
         if board.side_to_move() != Color::White {
-            return Err("decoded board does not have White to move".to_string());
+            return Err(RecordError::NotNormalized);
         }
         Ok(())
     }
@@ -470,6 +549,7 @@ pub struct RecordERSMDecodeResult {
     pub result: GameResult,
 }
 
+/// Returns the numeric value assigned to a piece, taking into account its color and board flip.
 const fn piece_value(piece: Piece, flip: bool) -> u8 {
     let friendly = match (piece.color, flip) {
         (Color::White, false) | (Color::Black, true) => true,
@@ -478,9 +558,13 @@ const fn piece_value(piece: Piece, flip: bool) -> u8 {
     friendly as u8 * 6u8 + piece.piece_type as u8 + 1
 }
 
-fn from_piece_value(value: u8, flip: bool) -> Result<Piece, String> {
+/// Reconstructs a `Piece` from its numeric value, taking into account its color and board flip.
+fn from_piece_value(value: u8, flip: bool) -> Result<Piece, BytesError> {
     if !(1..=12).contains(&value) {
-        return Err(format!("invalid piece value: {}", value));
+        return Err(BytesError::InvalidField {
+            field: "piece value",
+            value,
+        });
     }
     let value = value - 1;
     let friendly = (value / 6) != 0;
@@ -500,15 +584,17 @@ fn from_piece_value(value: u8, flip: bool) -> Result<Piece, String> {
     Ok(Piece::new(piece_type, color))
 }
 
+/// Converts a centipawn evaluation to a win probability in the range 0..255.
 fn encode_eval(cp: f32) -> u8 {
     (1.0 / (1.0 + (-0.00368208 * cp).exp()) * 255.0).round() as u8
 }
 
+/// Converts a win probability in the range 0..255 back to a centipawn evaluation.
 fn decode_eval(value: u8) -> f32 {
     -(1.0 / (value as f32 / 255.0).clamp(1e-6, 1.0 - 1e-6) - 1.0).ln() / 0.00368208
 }
 
-/// Flattens a move into its index in the model's policy vector.
+/// Packs a move into its move code.
 pub fn encode_move(mv: Move) -> usize {
     match mv.promotion() {
         None => mv.source().index() * 64 + mv.dest().index(),
@@ -521,34 +607,34 @@ pub fn encode_move(mv: Move) -> usize {
                 // Not reachable: Move rejects pawn/king promotions.
                 PieceType::Pawn | PieceType::King => 4,
             };
-            N_NON_PROMOTION_MOVE_INDICES
+            N_QUIET_MOVE_CODES
                 + (mv.source().file() as usize * 8 + mv.dest().file() as usize) * 4
                 + piece
         }
     }
 }
 
-/// Rebuilds a move from its index in the model's policy vector.
-pub fn decode_move(index: usize) -> Result<Move, String> {
-    if index >= N_MOVE_INDICES {
-        return Err(format!("move index out of range: {index}"));
+/// Rebuilds a move from its move code.
+pub fn decode_move(index: usize) -> Result<Move, BytesError> {
+    if index >= N_MOVE_CODES {
+        return Err(BytesError::MoveIndexOutOfRange { index });
     }
 
-    if index < N_NON_PROMOTION_MOVE_INDICES {
+    if index < N_QUIET_MOVE_CODES {
         // The range check above guarantees both indices are in 0..64.
         let source = Square::from_index_unchecked(index / 64);
         let dest = Square::from_index_unchecked(index % 64);
         return Ok(Move::new(source, dest, None));
     }
 
-    let promotion = index - N_NON_PROMOTION_MOVE_INDICES;
+    let promotion = index - N_QUIET_MOVE_CODES;
     let piece = match promotion % 4 {
         0 => PieceType::Knight,
         1 => PieceType::Bishop,
         2 => PieceType::Rook,
         _ => PieceType::Queen,
     };
-    // A promotion index is 8 * 8 * 4, so both coordinates are in 0..8.
+    // The promotion space is 8 * 8 * 4, so both coordinates are in 0..8.
     let source = Square::new_unchecked(6, (promotion / 4 / 8) as u8);
     let dest = Square::new_unchecked(7, (promotion / 4 % 8) as u8);
     Ok(Move::new(source, dest, Some(piece)))
@@ -659,13 +745,13 @@ mod tests {
                 let mv = if flip { mv.mirrored() } else { mv };
                 let index = encode_move(mv);
                 assert!(
-                    index < N_MOVE_INDICES,
+                    index < N_MOVE_CODES,
                     "{fen}: {} index {index} in range",
                     mv.to_string()
                 );
                 assert!(
                     !seen.contains(&index),
-                    "{fen}: policy index {index} is not unique"
+                    "{fen}: move code {index} is not unique"
                 );
                 seen.push(index);
                 assert_eq!(
@@ -681,11 +767,19 @@ mod tests {
 
     #[test]
     fn rejects_move_indices_out_of_range() {
-        assert_eq!(N_NON_PROMOTION_MOVE_INDICES, 4096);
-        assert_eq!(N_PROMOTION_MOVE_INDICES, 256);
-        assert_eq!(N_MOVE_INDICES, 4352);
-        assert!(decode_move(N_MOVE_INDICES).is_err());
-        assert!(decode_move(usize::MAX).is_err());
+        assert_eq!(N_QUIET_MOVE_CODES, 4096);
+        assert_eq!(N_PROMOTION_MOVE_CODES, 256);
+        assert_eq!(N_MOVE_CODES, 4352);
+        assert_eq!(
+            decode_move(N_MOVE_CODES).unwrap_err(),
+            BytesError::MoveIndexOutOfRange {
+                index: N_MOVE_CODES
+            }
+        );
+        assert_eq!(
+            decode_move(usize::MAX).unwrap_err(),
+            BytesError::MoveIndexOutOfRange { index: usize::MAX }
+        );
     }
 
     #[test]
@@ -734,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn records_store_the_flattened_move_index() {
+    fn records_store_the_move_code() {
         let board = Board::from_fen("4k3/7P/8/8/8/8/8/4K3 w - - 0 1")
             .expect("test position should be valid");
         let mv = Move::from_san("h8=Q", &board).expect("h8=Q should be legal");

@@ -370,6 +370,7 @@ where
     }
 }
 
+/// Reads the manifest file from the dataset directory, returning a list of shard paths and their record counts.
 pub fn read_manifest(dataset_dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
     let manifest_path = dataset_dir.join("manifest.csv");
     let manifest = fs::read_to_string(&manifest_path)

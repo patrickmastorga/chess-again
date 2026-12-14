@@ -2,15 +2,17 @@ use burn::data::dataloader::batcher::Batcher;
 use burn::tensor::{Bool, Device, Int, Tensor, TensorData};
 
 use chess_again_core::{Board, Color};
-use chess_again_dataset::{N_MOVE_INDICES, RECORD_RSM_SIZE, RecordRSM, encode_move};
+use chess_again_dataset::{N_MOVE_CODES, RECORD_RSM_SIZE, RecordRSM, encode_move};
 use chess_again_network::N_POLICY_CLASSES;
 
 const N_SQUARES: usize = 64;
 const N_INPUT_FEATURES: usize = 20;
 
-// The policy vector is defined once by the model geometry; keep the dataset's
-// index scheme in sync with it.
-const _: () = assert!(N_MOVE_INDICES == N_POLICY_CLASSES);
+// The dataset stores each move as a move code, while the model predicts a
+// flattened policy vector. Here the two happen to coincide one-to-one, so a
+// move code is used directly as a policy index. This assert is what ties the
+// two vocabularies together; it is the only place that knows they coincide.
+const _: () = assert!(N_MOVE_CODES == N_POLICY_CLASSES);
 
 #[derive(Debug, Clone)]
 pub struct V1Batch {
@@ -104,7 +106,7 @@ fn mark_legal_moves(board: &Board, batch_index: usize, policy_illegal_masks: &mu
 mod tests {
     use super::*;
     use chess_again_core::{GameResult, Move, Square};
-    use chess_again_dataset::N_NON_PROMOTION_MOVE_INDICES;
+    use chess_again_dataset::N_QUIET_MOVE_CODES;
 
     #[test]
     fn batches_normalized_record_targets_and_legal_masks() {
@@ -157,14 +159,14 @@ mod tests {
         // h7-h8 queen: index 4096 + (from_file * 8 + to_file) * 4 + queen.
         assert_eq!(
             batch.policy_targets.to_data().try_to_vec::<i32>().unwrap(),
-            [(N_NON_PROMOTION_MOVE_INDICES + (7 * 8 + 7) * 4 + 3) as i32]
+            [(N_QUIET_MOVE_CODES + (7 * 8 + 7) * 4 + 3) as i32]
         );
         let policy_mask = batch
             .policy_illegal_mask
             .to_data()
             .try_to_vec::<bool>()
             .unwrap();
-        assert!(!policy_mask[N_NON_PROMOTION_MOVE_INDICES + (7 * 8 + 7) * 4 + 3]);
+        assert!(!policy_mask[N_QUIET_MOVE_CODES + (7 * 8 + 7) * 4 + 3]);
         assert_eq!(
             policy_mask.iter().filter(|illegal| !**illegal).count(),
             board.legal_moves().len()

@@ -1,6 +1,19 @@
 use crate::bitboard::Bitboard;
 use crate::board::{Board, Color, Move, PieceType, Square};
 
+/// Error type for indicating illegal moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IllegalMove;
+
+impl std::fmt::Display for IllegalMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "move is not legal in this position")
+    }
+}
+
+impl std::error::Error for IllegalMove {}
+
+/// A trait for collecting generated moves. This allows the move generation code to be generic over the type of collection used to store moves.
 pub trait MoveSink {
     fn push(&mut self, mv: Move);
 }
@@ -11,6 +24,7 @@ impl MoveSink for Vec<Move> {
     }
 }
 
+/// A helper struct for storing information about pinned pieces.
 #[derive(Debug)]
 struct Pins {
     pub any: Bitboard,
@@ -25,6 +39,7 @@ struct Pins {
 }
 
 impl Pins {
+    /// Restricts the given destinations to only those that are legal for a piece at the given source square.
     fn restrict_moves(&self, source: usize, destinations: Bitboard) -> Bitboard {
         if !self.any.contains(source) {
             return destinations;
@@ -58,34 +73,43 @@ impl Pins {
 }
 
 impl Board {
-    fn king_index(&self, color: Color) -> usize {
+    /// Returns the index of the king of the given color.
+    pub fn king_index(&self, color: Color) -> usize {
         self.kings(color)
             .lsb_index()
             .expect("King should always be on the board.")
     }
 
+    /// Returns true if the side to move is in check, false otherwise.
     pub fn in_check(&self) -> bool {
         let king_index = self.king_index(self.side_to_move());
         self.is_attacked_ignore_king(king_index)
     }
 
+    /// Returns a vector of all legal moves for the side to move.
     pub fn legal_moves(&self) -> Vec<Move> {
         let mut legal_moves = Vec::new();
         self.generate_legal_moves(&mut legal_moves);
         legal_moves
     }
 
+    /// Returns true if the given move is legal, false otherwise.
+    /// Not optimized for performance, as it generates all legal moves and checks if the given move is in that list.
     pub fn is_legal_move(&self, mv: Move) -> bool {
         self.legal_moves().contains(&mv)
     }
 
-    pub fn make_move(&mut self, mv: Move) -> Result<Option<PieceType>, String> {
+    /// Makes the given move if it is legal, returning the captured piece type if any.
+    /// Returns an error if the move is illegal.
+    pub fn make_move(&mut self, mv: Move) -> Result<Option<PieceType>, IllegalMove> {
         if !self.is_legal_move(mv) {
-            return Err(format!("Illegal move: {mv}"));
+            return Err(IllegalMove);
         }
         Ok(self.make_move_unchecked(mv))
     }
 
+    /// Counts the number of leaf nodes in the move tree up to the given depth, starting from the current position.
+    /// This is useful for testing the move generation code against known perft results or benchmarking the move generation performance.
     pub fn perft(&mut self, depth: u32) -> u64 {
         let mut move_stack = Vec::new();
         self._perft(depth, &mut move_stack)
@@ -108,6 +132,7 @@ impl Board {
         nodes
     }
 
+    /// Generates all legal moves for the side to move and pushes them to the given MoveSink.
     pub fn generate_legal_moves<S: MoveSink>(&self, moves: &mut S) {
         let (num_checks, blocks, pins) = self.calculate_checks_and_pins();
 
@@ -274,6 +299,7 @@ impl Board {
         }
     }
 
+    /// Returns the number of checks, a bitboard of squares that can block the check, and a Pins struct containing information about pinned pieces.
     fn calculate_checks_and_pins(&self) -> (usize, Bitboard, Pins) {
         let opponent = self.side_to_move().opposite();
         let enemy_pawns = self.pawns(opponent);
@@ -409,21 +435,7 @@ impl Board {
         (num_checks, blocks, pins)
     }
 
-    fn is_attacked_ignore_king(&self, square: usize) -> bool {
-        let opponent = self.side_to_move().opposite();
-        let enemy_pawns = self.pawns(opponent);
-        let enemy_knights = self.knights(opponent);
-        let enemy_kings = self.kings(opponent);
-        let diagonal_attackers = self.bishops(opponent) | self.queens(opponent);
-        let straight_attackers = self.rooks(opponent) | self.queens(opponent);
-        let occupancy = self.all_pieces() & !self.kings(self.side_to_move());
-
-        !(BITBOARDS.pawn_attacks[self.side_to_move() as usize][square] & enemy_pawns).is_empty()
-            || !(BITBOARDS.knight_attacks[square] & enemy_knights).is_empty()
-            || !(BITBOARDS.king_attacks[square] & enemy_kings).is_empty()
-            || !(bishop_attacks(square, occupancy) & diagonal_attackers).is_empty()
-            || !(rook_attacks(square, occupancy) & straight_attackers).is_empty()
-    }
+    // Pseudo legal move bitboard functions
 
     fn pawn_moves(&self, square: usize) -> Bitboard {
         let all_pieces = self.all_pieces();
@@ -473,6 +485,27 @@ impl Board {
         BITBOARDS.king_attacks[square] & !friendly_pieces
     }
 
+    // Special helpers
+
+    // Returns true if the given square is attacked by the opponent, treating the king as if it were not on the board.
+    /// This is used for determining if a given king move is legal, as the king cannot move into check.
+    fn is_attacked_ignore_king(&self, square: usize) -> bool {
+        let opponent = self.side_to_move().opposite();
+        let enemy_pawns = self.pawns(opponent);
+        let enemy_knights = self.knights(opponent);
+        let enemy_kings = self.kings(opponent);
+        let diagonal_attackers = self.bishops(opponent) | self.queens(opponent);
+        let straight_attackers = self.rooks(opponent) | self.queens(opponent);
+        let occupancy = self.all_pieces() & !self.kings(self.side_to_move());
+
+        !(BITBOARDS.pawn_attacks[self.side_to_move() as usize][square] & enemy_pawns).is_empty()
+            || !(BITBOARDS.knight_attacks[square] & enemy_knights).is_empty()
+            || !(BITBOARDS.king_attacks[square] & enemy_kings).is_empty()
+            || !(bishop_attacks(square, occupancy) & diagonal_attackers).is_empty()
+            || !(rook_attacks(square, occupancy) & straight_attackers).is_empty()
+    }
+
+    /// Returns true if a given en passant move is legal
     fn is_en_passant_legal(
         &self,
         source: usize,
@@ -495,12 +528,14 @@ impl Board {
         let occupancy = self
             .all_pieces()
             .with_set(en_passant_index)
-            .with_clear(source)
-            .with_clear(target);
+            .with_cleared(source)
+            .with_cleared(target);
         (bishop_attacks(king_index, occupancy) & diagonal_attackers).is_empty()
             && (rook_attacks(king_index, occupancy) & straight_attackers).is_empty()
     }
 }
+
+// Sliding piece attacks bitboard functions
 
 fn northeast_sliding_attacks(square: usize, occupancy: Bitboard) -> Bitboard {
     let ray = BITBOARDS.northeast_ray[square];
@@ -580,6 +615,7 @@ fn rook_attacks(square: usize, occupancy: Bitboard) -> Bitboard {
         | west_sliding_attacks(square, occupancy)
 }
 
+/// Struct for storing precomputed bitboards
 pub struct BitboardTables {
     pub north_ray: [Bitboard; 64],
     pub south_ray: [Bitboard; 64],

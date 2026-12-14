@@ -65,7 +65,7 @@ impl Bitboard {
         Bitboard(self.0 | (1u64 << square))
     }
 
-    pub const fn with_clear(&self, square: usize) -> Self {
+    pub const fn with_cleared(&self, square: usize) -> Self {
         Bitboard(self.0 & !(1u64 << square))
     }
 

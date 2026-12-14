@@ -6,16 +6,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::Move;
-use crate::engine::{Engine, Score, SearchResult};
+use crate::engine::{Engine, EngineError, Score, SearchResult};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum UciEvent {
-    BestMove {
-        best: Move,
-        ponder: Option<Move>,
-    },
+    BestMove { best: Move, ponder: Option<Move> },
     Info(Info),
     Other(String),
 }
@@ -35,6 +32,9 @@ pub enum Go {
     Infinite,      // keep going until stop(); bestmove arrives then
 }
 
+/// A wrapper around a UCI-compatible chess engine process. Both synchronous and asynchronous.
+/// Is blocking when initiating the engine and when setting options or positions.
+/// Searches are asynchronous; events are collected asynchronously and can be retrieved from the event buffer.
 pub struct UciEngine {
     pub name: String,
     pub author: String,
@@ -48,6 +48,7 @@ pub struct UciEngine {
 }
 
 impl UciEngine {
+    /// Spawns a new UCI engine process and blocks until it responds to the `uci` handshake.
     pub fn new(program: impl AsRef<OsStr>) -> io::Result<Self> {
         let mut child = Command::new(program)
             .stdin(Stdio::piped())
@@ -88,28 +89,30 @@ impl UciEngine {
         Ok(engine)
     }
 
+    /// Returns true if the engine process is still running
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Block until the engine is idle. This is your synchronization primitive:
-    /// call it after ucinewgame/setoption/position and before reading results.
+    /// Sends the `isready` command and blocks until the engine responds with `readyok`
     pub fn sync(&mut self) -> io::Result<()> {
         self.send_line("isready")?;
         self.wait_for_line("readyok", HANDSHAKE_TIMEOUT)
     }
 
+    /// Sends the `ucinewgame` command to the engine, blocks until isready
     pub fn send_new_game(&mut self) -> io::Result<()> {
         self.send_line("ucinewgame")?;
         self.sync()
     }
 
+    /// Sends the `setoption` command to the engine, blocks until isready
     pub fn set_option(&mut self, name: &str, value: &str) -> io::Result<()> {
         self.send_line(format!("setoption name {name} value {value}"))?;
         self.sync()
     }
 
-    /// `moves` are UCI strings like "e2e4", applied after the FEN.
+    /// Sends the `position fen` command to the engine, blocks until isready
     pub fn send_position(&mut self, fen: &str, moves: &[Move]) -> io::Result<()> {
         let mut cmd = format!("position fen {fen}");
         if !moves.is_empty() {
@@ -123,7 +126,7 @@ impl UciEngine {
         self.sync()
     }
 
-    /// Starts a search.
+    /// Sends the `go` command to the engine
     pub fn send_go(&mut self, limit: Go) -> io::Result<()> {
         self.send_line(match limit {
             Go::Depth(d) => format!("go depth {d}"),
@@ -132,12 +135,12 @@ impl UciEngine {
         })
     }
 
+    /// Sends the `stop` command to the engine
     pub fn send_stop(&mut self) -> io::Result<()> {
         self.send_line("stop")
     }
 
     /// Non-blocking drain of everything the engine produced since the last call.
-    /// Call this every frame from your egui update().
     pub fn drain_events(&mut self) -> Vec<UciEvent> {
         let before = self.events.len();
         self.poll_events();
@@ -155,31 +158,28 @@ impl UciEngine {
         }
     }
 
-    /// Consumes the finished search's `bestmove` and the eval that led to it.
+    /// If the event buffer contains a `bestmove`, returns the `bestmove` and the most recent evaluation.
+    /// Clears the event buffer after extracting the result.
     fn take_result(&mut self) -> Option<SearchResult> {
-        let index = self
-            .events
-            .iter()
-            .position(|event| matches!(event, UciEvent::BestMove { .. }))?;
-        let UciEvent::BestMove { best, .. } = self.events.remove(index) else {
-            unreachable!("index selected a bestmove")
-        };
+        let best_move = self.events.iter().rev().find_map(|event| match event {
+            UciEvent::BestMove { best, .. } => Some(*best),
+            _ => None,
+        })?;
         let eval = self.events.iter().rev().find_map(|event| match event {
             UciEvent::Info(info) => info.score,
             _ => None,
         });
         self.events.clear();
-        Some(SearchResult {
-            best_move: best,
-            eval,
-        })
+        Some(SearchResult { best_move, eval })
     }
 
+    /// Sends a line to the engine's stdin and flushes it.
     fn send_line(&mut self, cmd: impl AsRef<str>) -> io::Result<()> {
         writeln!(self.stdin, "{}", cmd.as_ref())?; // UCI is LF-terminated lines
         self.stdin.flush()
     }
 
+    /// Waits for a line from the engine's stdout that starts with the given prefix, with a timeout.
     fn wait_for_line(&mut self, prefix: &str, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -201,6 +201,8 @@ impl UciEngine {
         ))
     }
 
+    /// Waits for the engine to respond with `uciok`, with a timeout.
+    /// Also extracts the engine's name and author from the `id` lines, if present.
     fn wait_for_uciok(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -230,30 +232,29 @@ impl UciEngine {
 }
 
 impl Engine for UciEngine {
-    fn start_search_async(&mut self, fen: &str, time: Option<u64>) -> Result<(), String> {
+    fn start_search_async(&mut self, fen: &str, time: Option<u64>) -> Result<(), EngineError> {
         self.events.clear();
-        self.send_new_game().map_err(|error| error.to_string())?;
-        self.send_position(fen, &[])
-            .map_err(|error| error.to_string())?;
+        self.send_new_game().map_err(EngineError::Io)?;
+        self.send_position(fen, &[]).map_err(EngineError::Io)?;
         let limit = match time {
             Some(ms) => Go::Movetime(ms),
             None => Go::Infinite,
         };
-        self.send_go(limit).map_err(|error| error.to_string())?;
+        self.send_go(limit).map_err(EngineError::Io)?;
         self.searching = true;
         Ok(())
     }
 
-    fn poll(&mut self) -> Result<Option<SearchResult>, String> {
+    fn poll(&mut self) -> Result<Option<SearchResult>, EngineError> {
         self.poll_events();
         Ok(self.take_result())
     }
 
-    fn stop(&mut self) -> Result<Option<SearchResult>, String> {
+    fn stop(&mut self) -> Result<Option<SearchResult>, EngineError> {
         if !self.searching {
             return Ok(None);
         }
-        self.send_stop().map_err(|error| error.to_string())?;
+        self.send_stop().map_err(EngineError::Io)?;
         // Block until the search is fully over so no reply can outlive it.
         while self.searching {
             self.poll_events();
@@ -270,12 +271,12 @@ impl Drop for UciEngine {
     }
 }
 
+/// Parses a line of UCI output into a `UciEvent`.
 fn parse_line(line: &str) -> UciEvent {
     if let Some(rest) = line.strip_prefix("bestmove ") {
         let mut words = rest.split_whitespace();
-        let best =
-            Move::from_uci_str(words.next().expect("bestmove response must include a move"))
-                .expect("bestmove response must contain a valid UCI move");
+        let best = Move::from_uci_str(words.next().expect("bestmove response must include a move"))
+            .expect("bestmove response must contain a valid UCI move");
         let ponder = match (words.next(), words.next()) {
             (Some("ponder"), Some(move_text)) => Move::from_uci_str(move_text).ok(),
             _ => None,
@@ -288,6 +289,7 @@ fn parse_line(line: &str) -> UciEvent {
     UciEvent::Other(line.to_owned())
 }
 
+/// Parses a UCI "info" line into an `Info` struct.
 fn parse_info(line: &str) -> Info {
     let mut info = Info::default();
     let w: Vec<&str> = line.split_whitespace().collect();

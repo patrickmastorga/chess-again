@@ -43,51 +43,77 @@ impl Piece {
     }
 }
 
+/// Why a [`Square`] could not be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SquareError {
+    /// A rank or file outside `0..8`.
+    OutOfRange,
+    /// The algebraic notation of the square that was invalid.
+    InvalidAlgebraic { notation: String },
+}
+
+impl std::fmt::Display for SquareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfRange => write!(f, "square index must be in 0..64"),
+            Self::InvalidAlgebraic { notation } => {
+                write!(f, "invalid algebraic square: {}", notation)
+            }
+        }
+    }
+}
+
+impl std::error::Error for SquareError {}
+
 /// A board square using `rank * 8 + file`, with `a1 = 0` and `h8 = 63`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Square(u8);
 
 impl Square {
     /// Creates a square from zero-based rank and file coordinates.
-    pub fn new(rank: u8, file: u8) -> Result<Self, String> {
+    pub fn new(rank: u8, file: u8) -> Result<Self, SquareError> {
         if rank >= 8 || file >= 8 {
-            return Err("square rank and file must be in 0..8".to_string());
+            return Err(SquareError::OutOfRange);
         }
         Ok(Self(rank * 8 + file))
     }
 
     /// Creates a square from a `rank * 8 + file` index.
-    pub fn from_index(index: u8) -> Result<Self, String> {
+    pub fn from_index(index: u8) -> Result<Self, SquareError> {
         if index >= 64 {
-            return Err("square index must be in 0..64".to_string());
+            return Err(SquareError::OutOfRange);
         }
         Ok(Self(index))
     }
 
-    /// Creates a square from a valid `rank * 8 + file` index without checking.
-    pub(crate) const fn from_index_unchecked(index: usize) -> Self {
+    /// Creates a square from a `rank * 8 + file` index without checking.
+    pub const fn from_index_unchecked(index: usize) -> Self {
         Self(index as u8)
     }
 
-    /// Creates a square from valid zero-based rank and file coordinates without checking.
-    pub(crate) const fn new_unchecked(rank: u8, file: u8) -> Self {
+    /// Creates a square from zero-based rank and file coordinates without checking.
+    pub const fn new_unchecked(rank: u8, file: u8) -> Self {
         Self(rank * 8 + file)
     }
 
     /// Parses an algebraic square name such as `"e4"`.
-    pub fn from_algebraic(notation: &str) -> Result<Self, String> {
+    pub fn from_algebraic(notation: &str) -> Result<Self, SquareError> {
         let bytes = notation.as_bytes();
         if bytes.len() != 2 {
-            return Err(format!("invalid square: {notation}"));
+            return Err(SquareError::InvalidAlgebraic {
+                notation: notation.to_string(),
+            });
         }
-        let file = bytes[0]
-            .checked_sub(b'a')
-            .filter(|file| *file < 8)
-            .ok_or_else(|| format!("invalid square: {notation}"))?;
-        let rank = bytes[1]
-            .checked_sub(b'1')
-            .filter(|rank| *rank < 8)
-            .ok_or_else(|| format!("invalid square: {notation}"))?;
+        let file = bytes[0].checked_sub(b'a').filter(|file| *file < 8).ok_or(
+            SquareError::InvalidAlgebraic {
+                notation: notation.to_string(),
+            },
+        )?;
+        let rank = bytes[1].checked_sub(b'1').filter(|rank| *rank < 8).ok_or(
+            SquareError::InvalidAlgebraic {
+                notation: notation.to_string(),
+            },
+        )?;
         Self::new(rank, file)
     }
 
@@ -120,10 +146,39 @@ impl Square {
         (self.rank() + self.file()) % 2 == 1
     }
 
+    /// Returns a new square that is the mirror of this square across the horizontal axis of the board.
     pub const fn mirrored(self) -> Self {
         Self(self.0 ^ 0b111000)
     }
 }
+
+/// An error that can occur when parsing algebraic notation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UciMoveError {
+    InvalidLength,
+    /// A string that is not a valid algebraic notation
+    InvalidSquare {
+        notation: String,
+    },
+    /// A promotion piece that is not valid.
+    InvalidPromotion {
+        piece: char,
+    },
+}
+
+impl std::fmt::Display for UciMoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidLength => write!(f, "invalid move length"),
+            Self::InvalidSquare { notation } => {
+                write!(f, "invalid algebraic notation: {}", notation)
+            }
+            Self::InvalidPromotion { piece } => write!(f, "invalid promotion piece: {}", piece),
+        }
+    }
+}
+
+impl std::error::Error for UciMoveError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Move {
@@ -133,6 +188,7 @@ pub struct Move {
 }
 
 impl Move {
+    /// A null move, used to represent no move.
     pub const NULL: Self = Self {
         source: Square::from_index_unchecked(0),
         dest: Square::from_index_unchecked(0),
@@ -162,37 +218,46 @@ impl Move {
         self.promotion
     }
 
-    pub fn from_uci_str(s: &str) -> Result<Self, String> {
-        let input = s.trim().to_ascii_lowercase();
-        if input == "0000" {
-            return Ok(Self::NULL);
-        }
-        let input_bytes = input.as_bytes();
-        if input_bytes.len() != 4 && input_bytes.len() != 5 {
-            return Err(format!("Invalid UCI string: '{input}'"));
-        }
-
-        let from = Square::from_algebraic(&input[0..2])
-            .map_err(|_| format!("Invalid UCI string: '{input}'"))?;
-        let to = Square::from_algebraic(&input[2..4])
-            .map_err(|_| format!("Invalid UCI string: '{input}'"))?;
-        let promotion = match input_bytes.get(4) {
-            None => None,
-            Some(b'n') => Some(PieceType::Knight),
-            Some(b'b') => Some(PieceType::Bishop),
-            Some(b'r') => Some(PieceType::Rook),
-            Some(b'q') => Some(PieceType::Queen),
-            Some(_) => return Err(format!("Invalid UCI promotion: '{input}'")),
-        };
-        Ok(Self::new(from, to, promotion))
-    }
-
+    /// Returns a new move that is the mirror of this move across the horizontal axis of the board.
     pub fn mirrored(&self) -> Self {
         Self {
             source: self.source.mirrored(),
             dest: self.dest.mirrored(),
             promotion: self.promotion,
         }
+    }
+
+    /// Parses a move from a UCI string, e.g. `"e2e4"` or `"e7e8q"`.
+    pub fn from_uci_str(s: &str) -> Result<Self, UciMoveError> {
+        let input = s.trim().to_ascii_lowercase();
+        if input == "0000" {
+            return Ok(Self::NULL);
+        }
+        let input_bytes = input.as_bytes();
+        if input_bytes.len() != 4 && input_bytes.len() != 5 {
+            return Err(UciMoveError::InvalidLength);
+        }
+
+        let from =
+            Square::from_algebraic(&input[0..2]).map_err(|_| UciMoveError::InvalidSquare {
+                notation: input[0..2].to_string(),
+            })?;
+        let to = Square::from_algebraic(&input[2..4]).map_err(|_| UciMoveError::InvalidSquare {
+            notation: input[2..4].to_string(),
+        })?;
+        let promotion = match input_bytes.get(4) {
+            None => None,
+            Some(b'n') => Some(PieceType::Knight),
+            Some(b'b') => Some(PieceType::Bishop),
+            Some(b'r') => Some(PieceType::Rook),
+            Some(b'q') => Some(PieceType::Queen),
+            Some(_) => {
+                return Err(UciMoveError::InvalidPromotion {
+                    piece: input_bytes[4] as char,
+                });
+            }
+        };
+        Ok(Self::new(from, to, promotion))
     }
 }
 
@@ -229,18 +294,32 @@ impl Display for Move {
 pub struct CastlingRights(u8);
 
 impl CastlingRights {
+    /// Creates a new `CastlingRights` with no castling rights for either side.
     pub fn empty() -> Self {
         Self(0u8)
     }
 
+    /// Returns the bit representation of the castling rights.
+    /// The bits are interpreted as follows:
+    /// - Bit 0: White kingside castling right
+    /// - Bit 1: White queenside castling right
+    /// - Bit 2: Black kingside castling right
+    /// - Bit 3: Black queenside castling right
     pub fn bits(&self) -> u8 {
         self.0
     }
 
+    /// Creates a new `CastlingRights` from the given bit representation.
+    /// The bits are interpreted as follows:
+    /// - Bit 0: White kingside castling right
+    /// - Bit 1: White queenside castling right
+    /// - Bit 2: Black kingside castling right
+    /// - Bit 3: Black queenside castling right
     pub fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
+    /// Sets the kingside castling right for the given color.
     pub fn set_kingside(&mut self, color: Color, can_castle: bool) {
         match color {
             Color::White => {
@@ -260,6 +339,7 @@ impl CastlingRights {
         }
     }
 
+    /// Sets the queenside castling right for the given color.
     pub fn set_queenside(&mut self, color: Color, can_castle: bool) {
         match color {
             Color::White => {
@@ -279,6 +359,7 @@ impl CastlingRights {
         }
     }
 
+    /// Returns true if the given color has kingside castling rights, false otherwise.
     pub fn kingside(&self, color: Color) -> bool {
         match color {
             Color::White => self.0 & 0b0001 != 0,
@@ -286,6 +367,7 @@ impl CastlingRights {
         }
     }
 
+    /// Returns true if the given color has queenside castling rights, false otherwise.
     pub fn queenside(&self, color: Color) -> bool {
         match color {
             Color::White => self.0 & 0b0010 != 0,
@@ -293,7 +375,8 @@ impl CastlingRights {
         }
     }
 
-    pub fn flipped(&self) -> Self {
+    /// Returns a new `CastlingRights`, swapping the castling rights of white and black.
+    pub fn mirrored(&self) -> Self {
         let black = self.0 >> 2;
         let white = self.0 & 0b0011;
         Self((white << 2) | black)
@@ -309,6 +392,35 @@ struct BoardMetadata {
     zobrist: u64,
 }
 
+/// Why a [`Board`] could not be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoardError {
+    /// A side does not have exactly one king.
+    KingCount { color: Color },
+    /// A castling right names a king or rook that is not on its original square.
+    InvalidCastlingRight { color: Color, kingside: bool },
+    /// The en-passant square could not have arisen from a legal double jump.
+    EnPassant,
+}
+
+impl std::fmt::Display for BoardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BoardError::KingCount { color } => {
+                write!(f, "Invalid number of kings for color {:?}", color)
+            }
+            BoardError::InvalidCastlingRight { color, kingside } => write!(
+                f,
+                "Invalid castling right for color {:?}, kingside: {}",
+                color, kingside
+            ),
+            BoardError::EnPassant => write!(f, "Invalid en-passant square"),
+        }
+    }
+}
+
+impl std::error::Error for BoardError {}
+
 /// Primary structure for representing and manipulating a chess board state
 #[derive(Debug, Clone)]
 pub struct Board {
@@ -319,13 +431,16 @@ pub struct Board {
     moves: Vec<(Move, Option<PieceType>)>,
 }
 impl Board {
+    /// Creates a new `Board` from the given pieces, side to move, castling rights, en passant square, and fifty-move clock.
     pub fn new(
         pieces: &[(Square, Piece)],
         side_to_move: Color,
         castling_rights: CastlingRights,
         en_passant_square: Option<Square>,
         fifty_move_clock: u8,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BoardError> {
+        // Set board fields and initialize zobrist hash
+
         let fifty_move_clock = fifty_move_clock.min(100);
         let mut board = Board {
             colors: [Bitboard::EMPTY; 2],
@@ -369,10 +484,10 @@ impl Board {
 
         // one king of each color
         if board.kings(Color::White).count() != 1 {
-            return Err("There must be exactly one white king.".to_string());
+            return Err(BoardError::KingCount { color: Color::White });
         }
         if board.kings(Color::Black).count() != 1 {
-            return Err("There must be exactly one black king.".to_string());
+            return Err(BoardError::KingCount { color: Color::Black });
         }
         let white_king_index = board
             .kings(Color::White)
@@ -388,32 +503,28 @@ impl Board {
             && (white_king_index != 4 || !board.rooks(Color::White).contains(7))
         {
             return Err(
-                "Invalid white kingside castling right. The king and rook do not reside on thier original squares"
-                .to_string()
+                BoardError::InvalidCastlingRight { color: Color::White, kingside: true }
             );
         }
         if board.castling_rights().queenside(Color::White)
             && (white_king_index != 4 || !board.rooks(Color::White).contains(0))
         {
             return Err(
-                "Invalid white queenside castling right. The king and rook do not reside on thier original squares"
-                .to_string()
+                BoardError::InvalidCastlingRight { color: Color::White, kingside: false }
             );
         }
         if board.castling_rights().kingside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(63))
         {
             return Err(
-                "Invalid black kingside castling right. The king and rook do not reside on thier original squares"
-                .to_string()
+                BoardError::InvalidCastlingRight { color: Color::Black, kingside: true }
             );
         }
         if board.castling_rights().queenside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(56))
         {
             return Err(
-                "Invalid black queenside castling right. The king and rook do not reside on thier original squares"
-                .to_string()
+                BoardError::InvalidCastlingRight { color: Color::Black, kingside: false }
             );
         }
 
@@ -434,7 +545,7 @@ impl Board {
                 }
                 _ => {
                     return Err(
-                        "En passant square must be on either the 3rd or 6th ranks.".to_string()
+                        BoardError::EnPassant
                     );
                 }
             };
@@ -445,8 +556,7 @@ impl Board {
                 || !board.pawns(color.opposite()).contains(destination)
             {
                 return Err(
-                    "Invalid en passant square. A pawn double jump could not have occured on the last move"
-                    .to_string()
+                    BoardError::EnPassant
                 );
             }
         }
@@ -644,7 +754,9 @@ impl Board {
 
     // public mutable methods
 
-    /// Makes the given move on the board, without checking legality. Returns the captured piece type, if any.
+    /// Makes the given move on the board. Returns the captured piece type, if any.
+    ///
+    /// **Unsafe**: does not check for existence of a piece on the source square, legality of the move, or any other invariants. Use with caution.
     pub fn make_move_unchecked(&mut self, mv: Move) -> Option<PieceType> {
         let source = mv.source().index();
         let destination = mv.dest().index();
@@ -743,8 +855,7 @@ impl Board {
             .piece_at_index(destination)
             .map(|piece| piece.piece_type)
             .expect("Destination square should have a piece.");
-        // Revert the metadata. The popped entry already holds the zobrist hash of the
-        // previous state, so only the active color itself still needs restoring.
+        // Revert the metadata.
         self.metadata.pop();
         self.side_to_move = self.side_to_move.opposite();
         // Revert the move
@@ -862,33 +973,33 @@ impl Board {
         }
     }
 
-    /// unsafe: does not check for existing pieces on the square
+    /// **Unsafe**: does not check for existing pieces on the square
     fn put_piece(&mut self, piece_type: PieceType, color: Color, square: usize) {
         self.pieces[piece_type as usize].set(square);
         self.colors[color as usize].set(square);
         *self.zobrist_mut() ^= zobrist::piece_square(piece_type, color, square);
     }
 
-    /// unsafe: does not check for existing pieces on the square
+    /// **Unsafe**: does not check for existing pieces on the square
     fn put_piece_no_zobrist(&mut self, piece_type: PieceType, color: Color, square: usize) {
         self.pieces[piece_type as usize].set(square);
         self.colors[color as usize].set(square);
     }
 
-    /// unsafe: assumes piece is present on the square
+    /// **Unsafe**: assumes piece is present on the square
     fn remove_piece(&mut self, piece_type: PieceType, color: Color, square: usize) {
         self.pieces[piece_type as usize].clear(square);
         self.colors[color as usize].clear(square);
         *self.zobrist_mut() ^= zobrist::piece_square(piece_type, color, square);
     }
 
-    /// unsafe: assumes piece is present on the square
+    /// **Unsafe**: assumes piece is present on the square
     fn remove_piece_no_zobrist(&mut self, piece_type: PieceType, color: Color, square: usize) {
         self.pieces[piece_type as usize].clear(square);
         self.colors[color as usize].clear(square);
     }
 
-    /// unsafe: assumes en passant square is unset
+    /// **Unsafe**: assumes en passant square is unset
     fn put_en_passant(&mut self, square: usize) {
         *self.en_passant_square_mut() = Some(Square::from_index_unchecked(square));
         *self.zobrist_mut() ^= zobrist::en_passant(square);
@@ -929,6 +1040,7 @@ impl Display for Board {
     }
 }
 
+/// Module for storing Zobrist hash values for pieces, colors, castling rights, and en passant squares.
 mod zobrist {
     use crate::{Color, PieceType};
 

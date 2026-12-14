@@ -1,9 +1,73 @@
 use std::fmt::Display;
 
-use crate::board::{Board, CastlingRights, Color, Piece, PieceType, Square};
+use crate::board::{Board, BoardError, CastlingRights, Color, Piece, PieceType, Square};
 
+/// The starting position in Forsyth-Edwards Notation (FEN).
 pub const STARTING_FEN: &'static str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+/// Why a FEN string could not be turned into a position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FenError {
+    /// The string does not have exactly six space-separated fields.
+    FieldCount,
+    /// The piece placement is not eight ranks of exactly eight files each.
+    PiecePlacement,
+    /// The active color is not `w` or `b`.
+    SideToMove,
+    /// The castling rights contain an unknown or duplicated letter.
+    CastlingRights,
+    /// The en passant field is neither `-` nor an algebraic square.
+    EnPassant,
+    /// The fifty-move clock is not a number.
+    FiftyMoveClock,
+    /// The fullmove number is not a number greater than zero.
+    FullmoveNumber,
+    /// Every field was well-formed, but the position they describe is illegal.
+    Illegal(BoardError),
+}
+
+impl std::fmt::Display for FenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FieldCount => write!(f, "FEN string must have 6 space-separated fields"),
+            Self::PiecePlacement => {
+                write!(f, "FEN piece placement must be 8 ranks of exactly 8 files")
+            }
+            Self::SideToMove => write!(f, "FEN active color must be 'w' or 'b'"),
+            Self::CastlingRights => write!(
+                f,
+                "FEN castling rights contain an invalid or duplicate letter"
+            ),
+            Self::EnPassant => write!(f, "FEN en passant field must be '-' or an algebraic square"),
+            Self::FiftyMoveClock => write!(f, "FEN fifty-move clock must be a number"),
+            Self::FullmoveNumber => {
+                write!(f, "FEN fullmove number must be a number greater than zero")
+            }
+            Self::Illegal(error) => write!(f, "FEN position is illegal: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Illegal(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<BoardError> for FenError {
+    fn from(error: BoardError) -> Self {
+        Self::Illegal(error)
+    }
+}
+
+/// Represents a chess position in Forsyth-Edwards Notation (FEN).
+///
+/// This is a thin holder for the six fields of a FEN string. It performs no
+/// validation of its own: each accessor parses and validates the field it
+/// reads, returning a [`FenError`] if the text was malformed.
 struct Fen {
     piece_placement: String,
     side_to_move: String,
@@ -14,109 +78,36 @@ struct Fen {
 }
 
 impl Fen {
-    pub fn from_str(fen_string: &str) -> Result<Self, String> {
+    /// Splits a FEN string into its six fields. The fields are not validated here
+    pub fn from_str(fen_string: &str) -> Result<Self, FenError> {
         let parts: Vec<&str> = fen_string.split_whitespace().collect();
         if parts.len() != 6 {
-            return Err("FEN string must have 6 space-separated fields.".to_string());
+            return Err(FenError::FieldCount);
         }
 
-        let piece_placement = parts[0].to_string();
-        let side_to_move = parts[1].to_string();
-        let castling_rights = parts[2].to_string();
-        let en_passant = parts[3].to_string();
-        let fifty_move_clock = parts[4].to_string();
-        let fullmove_number = parts[5].to_string();
+        Ok(Fen {
+            piece_placement: parts[0].to_string(),
+            side_to_move: parts[1].to_string(),
+            castling_rights: parts[2].to_string(),
+            en_passant: parts[3].to_string(),
+            fifty_move_clock: parts[4].to_string(),
+            fullmove_number: parts[5].to_string(),
+        })
+    }
 
-        // verify format
-        let ranks: Vec<&str> = piece_placement.split('/').collect();
+    /// Parses the piece placement part of the FEN into a vector of (Square, Piece) tuples.
+    pub fn piece_placement(&self) -> Result<Vec<(Square, Piece)>, FenError> {
+        let ranks: Vec<&str> = self.piece_placement.split('/').collect();
         if ranks.len() != 8 {
-            return Err("FEN piece placement must contain 8 ranks.".to_string());
+            return Err(FenError::PiecePlacement);
         }
+
+        let mut pieces = Vec::new();
         for (rank_index, rank) in ranks.iter().enumerate() {
             let mut file_count = 0;
             for character in rank.chars() {
                 match character {
-                    '1'..='8' => file_count += character.to_digit(10).unwrap(),
-                    'p' | 'n' | 'b' | 'r' | 'q' | 'k' | 'P' | 'N' | 'B' | 'R' | 'Q' | 'K' => {
-                        file_count += 1
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Invalid FEN piece placement character '{character}' in rank {}.",
-                            8 - rank_index
-                        ));
-                    }
-                }
-            }
-            if file_count != 8 {
-                return Err(format!(
-                    "FEN rank {} must contain exactly 8 files.",
-                    8 - rank_index
-                ));
-            }
-        }
-
-        if side_to_move != "w" && side_to_move != "b" {
-            return Err("FEN active color must be 'w' or 'b'.".to_string());
-        }
-
-        if castling_rights != "-" {
-            let mut seen = 0u8;
-            for character in castling_rights.chars() {
-                let flag = match character {
-                    'K' => 0b0001,
-                    'Q' => 0b0010,
-                    'k' => 0b0100,
-                    'q' => 0b1000,
-                    _ => return Err(format!("Invalid FEN castling right '{character}'.")),
-                };
-                if seen & flag != 0 {
-                    return Err(format!("Duplicate FEN castling right '{character}'."));
-                }
-                seen |= flag;
-            }
-        }
-
-        if en_passant != "-" {
-            if Square::from_algebraic(&en_passant).is_err() {
-                return Err(format!("Invalid FEN en passant square '{}'.", en_passant));
-            }
-        }
-
-        if fifty_move_clock.parse::<u32>().is_err() {
-            return Err(format!(
-                "Invalid FEN fifty_move_clock '{}'.",
-                fifty_move_clock
-            ));
-        }
-        match fullmove_number.parse::<u32>() {
-            Ok(0) | Err(_) => {
-                return Err(format!(
-                    "Invalid FEN fullmove number '{}'.",
-                    fullmove_number
-                ));
-            }
-            Ok(_) => {}
-        }
-
-        let fen = Fen {
-            piece_placement,
-            side_to_move,
-            castling_rights,
-            en_passant,
-            fifty_move_clock,
-            fullmove_number,
-        };
-        Ok(fen)
-    }
-
-    pub fn piece_placement(&self) -> Vec<(Square, Piece)> {
-        let mut pieces = Vec::new();
-        for (rank_index, rank) in self.piece_placement.split('/').enumerate() {
-            let mut file_index = 0;
-            for character in rank.chars() {
-                match character {
-                    '1'..='8' => file_index += character.to_digit(10).unwrap() as usize,
+                    '1'..='8' => file_count += character.to_digit(10).expect("matched 1..=8"),
                     'p' | 'n' | 'b' | 'r' | 'q' | 'k' | 'P' | 'N' | 'B' | 'R' | 'Q' | 'K' => {
                         let color = if character.is_uppercase() {
                             Color::White
@@ -130,63 +121,88 @@ impl Fen {
                             'r' => PieceType::Rook,
                             'q' => PieceType::Queen,
                             'k' => PieceType::King,
-                            _ => unreachable!(),
+                            _ => unreachable!("matched a piece letter above"),
                         };
                         let square =
-                            Square::new_unchecked((7 - rank_index) as u8, file_index as u8);
+                            Square::new_unchecked((7 - rank_index) as u8, file_count as u8);
                         pieces.push((square, Piece::new(piece_type, color)));
-                        file_index += 1;
+                        file_count += 1;
                     }
-                    _ => unreachable!("piece placement was validated above"),
+                    _ => return Err(FenError::PiecePlacement),
                 }
             }
+            if file_count != 8 {
+                return Err(FenError::PiecePlacement);
+            }
         }
-        pieces
+        Ok(pieces)
     }
 
-    pub fn side_to_move(&self) -> Color {
+    /// Parses the side to move part of the FEN into a Color enum.
+    pub fn side_to_move(&self) -> Result<Color, FenError> {
         match self.side_to_move.as_str() {
-            "w" => Color::White,
-            "b" => Color::Black,
-            _ => unreachable!("active color was validated above"),
+            "w" => Ok(Color::White),
+            "b" => Ok(Color::Black),
+            _ => Err(FenError::SideToMove),
         }
     }
 
-    pub fn castling_rights(&self) -> CastlingRights {
+    /// Parses the castling rights part of the FEN into a CastlingRights struct.
+    pub fn castling_rights(&self) -> Result<CastlingRights, FenError> {
+        if self.castling_rights == "-" {
+            return Ok(CastlingRights::empty());
+        }
+
         let mut rights = CastlingRights::empty();
+        let mut seen = 0u8;
         for character in self.castling_rights.chars() {
+            let flag = match character {
+                'K' => 0b0001,
+                'Q' => 0b0010,
+                'k' => 0b0100,
+                'q' => 0b1000,
+                _ => return Err(FenError::CastlingRights),
+            };
+            if seen & flag != 0 {
+                return Err(FenError::CastlingRights);
+            }
+            seen |= flag;
+
             match character {
                 'K' => rights.set_kingside(Color::White, true),
                 'Q' => rights.set_queenside(Color::White, true),
                 'k' => rights.set_kingside(Color::Black, true),
                 'q' => rights.set_queenside(Color::Black, true),
-                '-' => {}
-                _ => unreachable!("castling rights were validated above"),
+                _ => unreachable!("matched a castling letter above"),
             }
         }
-        rights
+        Ok(rights)
     }
 
-    pub fn en_passant_square(&self) -> Option<Square> {
+    /// Parses the en passant square part of the FEN into an Option<Square>.
+    pub fn en_passant_square(&self) -> Result<Option<Square>, FenError> {
         match self.en_passant.as_str() {
-            "-" => None,
-            square => {
-                Some(Square::from_algebraic(square).expect("En passant square validated above."))
-            }
+            "-" => Ok(None),
+            square => Square::from_algebraic(square)
+                .map(Some)
+                .map_err(|_| FenError::EnPassant),
         }
     }
 
-    pub fn fifty_move_clock(&self) -> u32 {
+    /// Parses the fifty-move clock part of the FEN into a u32.
+    pub fn fifty_move_clock(&self) -> Result<u32, FenError> {
         self.fifty_move_clock
             .parse()
-            .expect("fifty_move_clock clock validated above.")
+            .map_err(|_| FenError::FiftyMoveClock)
     }
 
+    /// Parses the fullmove number part of the FEN into a u32.
     #[allow(dead_code)]
-    pub fn fullmove_number(&self) -> u32 {
-        self.fullmove_number
-            .parse()
-            .expect("Fullmove number validated above.")
+    pub fn fullmove_number(&self) -> Result<u32, FenError> {
+        match self.fullmove_number.parse::<u32>() {
+            Ok(0) | Err(_) => Err(FenError::FullmoveNumber),
+            Ok(number) => Ok(number),
+        }
     }
 }
 
@@ -206,23 +222,26 @@ impl Display for Fen {
 }
 
 impl Board {
+    /// Creates a new Board in the starting position.
     pub fn starting() -> Self {
         Self::from_fen(STARTING_FEN).expect("starting FEN is valid!")
     }
 
-    pub fn from_fen(fen: &str) -> Result<Self, String> {
+    /// Creates a new Board from a FEN string.
+    pub fn from_fen(fen: &str) -> Result<Self, FenError> {
         let fen = Fen::from_str(fen)?;
-        let pieces = fen.piece_placement();
-        Board::new(
+        let pieces = fen.piece_placement()?;
+        let board = Board::new(
             &pieces,
-            fen.side_to_move(),
-            fen.castling_rights(),
-            fen.en_passant_square(),
-            fen.fifty_move_clock() as u8,
-        )
-        .map_err(|error| format!("Invalid FEN position: {error}"))
+            fen.side_to_move()?,
+            fen.castling_rights()?,
+            fen.en_passant_square()?,
+            fen.fifty_move_clock()? as u8,
+        )?;
+        Ok(board)
     }
 
+    /// Returns the FEN string representation of the current board position.
     pub fn to_fen(&self) -> String {
         let mut fen = String::new();
         for rank in (0..8).rev() {

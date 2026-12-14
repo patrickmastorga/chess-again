@@ -1,8 +1,10 @@
 use chrono::Local;
 
 use crate::board::{Board, Color, Move, PieceType, Square};
-use crate::fen::STARTING_FEN;
+use crate::fen::{FenError, STARTING_FEN};
+use crate::movegen::IllegalMove;
 
+/// Represents the result of a chess game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameResult {
     WhiteWin,
@@ -11,7 +13,8 @@ pub enum GameResult {
 }
 
 impl GameResult {
-    pub fn flip(self) -> Self {
+    /// Returns the mirrored result (e.g., WhiteWin becomes BlackWin and vice versa).
+    pub fn mirrored(self) -> Self {
         match self {
             GameResult::WhiteWin => GameResult::BlackWin,
             GameResult::BlackWin => GameResult::WhiteWin,
@@ -20,63 +23,81 @@ impl GameResult {
     }
 }
 
+/// Represents the PGN tags of a chess game, including the Seven Tag Roster and any additional tags.
 #[derive(Debug, Clone)]
-pub struct Game {
-    board: Board,
-    legal_moves: Vec<Move>,
-    result: Option<GameResult>,
-    san_moves: Vec<String>,
+struct PgnTags {
     event: String,
     site: String,
     date: String,
     round: String,
     white: String,
     black: String,
-    tags: Vec<(String, String)>,
+    additional: Vec<(String, String)>,
+}
+
+/// Represents a chess game, convertable to PGN.
+#[derive(Debug, Clone)]
+pub struct Game {
+    board: Board,
+    legal_moves: Vec<Move>,
+    result: Option<GameResult>,
+    san_moves: Vec<String>,
+    pgn_tags: PgnTags,
 }
 
 impl Game {
+    /// Creates a new Game in the starting position.
     pub fn new() -> Self {
         Self::starting_at_fen(STARTING_FEN).expect("Starting FEN is valid")
     }
 
-    pub fn starting_at_fen(fen: &str) -> Result<Self, String> {
+    /// Creates a new Game starting from the given FEN string.
+    pub fn starting_at_fen(fen: &str) -> Result<Self, FenError> {
         let mut game = Self {
             board: Board::from_fen(fen)?,
             legal_moves: Vec::new(),
             result: None,
             san_moves: Vec::new(),
-            event: "?".to_string(),
-            site: "?".to_string(),
-            date: Local::now().format("%Y.%m.%d").to_string(),
-            round: "?".to_string(),
-            white: "?".to_string(),
-            black: "?".to_string(),
-            tags: Vec::new(),
+            pgn_tags: PgnTags {
+                event: "?".to_string(),
+                site: "?".to_string(),
+                date: Local::now().format("%Y.%m.%d").to_string(),
+                round: "?".to_string(),
+                white: "?".to_string(),
+                black: "?".to_string(),
+                additional: Vec::new(),
+            },
         };
         if fen != STARTING_FEN {
-            game.tags.push(("SetUp".to_string(), "1".to_string()));
-            game.tags.push(("FEN".to_string(), fen.to_string()));
+            game.pgn_tags
+                .additional
+                .push(("SetUp".to_string(), "1".to_string()));
+            game.pgn_tags
+                .additional
+                .push(("FEN".to_string(), fen.to_string()));
         }
         game.update_legal_moves();
         Ok(game)
     }
 
+    /// Returns the result of the game, if it has ended.
     pub fn result(&self) -> Option<GameResult> {
         self.result
     }
 
+    /// Returns the current list of legal moves in the game.
     pub fn legal_moves(&self) -> &Vec<Move> {
         &self.legal_moves
     }
 
+    /// Returns the current board state of the game.
     pub fn board(&self) -> &Board {
         &self.board
     }
 
-    pub fn make_move(&mut self, mv: Move) -> Result<Option<PieceType>, String> {
+    pub fn make_move(&mut self, mv: Move) -> Result<Option<PieceType>, IllegalMove> {
         if !self.legal_moves.contains(&mv) {
-            return Err(format!("Illegal move: {mv}"));
+            return Err(IllegalMove);
         }
         self.san_moves
             .push(mv.to_san(&self.board).expect("move is legal."));
@@ -96,9 +117,10 @@ impl Game {
         Ok(captured_piece)
     }
 
-    pub fn forfeit(&mut self, color: Color) -> Result<(), String> {
+    /// Forfeits the game for the specified color. If the game already has a result, returns an error.
+    pub fn forfeit(&mut self, color: Color) -> Result<(), IllegalMove> {
         if self.result.is_some() {
-            return Err("Cannot forfeit a game that already has a result.".to_string());
+            return Err(IllegalMove);
         }
         self.result = Some(match color {
             Color::White => GameResult::BlackWin,
@@ -108,81 +130,97 @@ impl Game {
         Ok(())
     }
 
-    pub fn draw(&mut self) -> Result<(), String> {
+    /// Declares the game as a draw. If the game already has a result, returns an error.
+    pub fn draw(&mut self) -> Result<(), IllegalMove> {
         if self.result.is_some() {
-            return Err("Cannot declare a draw for a game that already has a result.".to_string());
+            return Err(IllegalMove);
         }
         self.result = Some(GameResult::Draw);
         self.legal_moves.clear();
         Ok(())
     }
 
+    /// Sets the PGN tag for the event name.
     pub fn set_event(&mut self, event: impl Into<String>) {
-        self.event = event.into();
+        self.pgn_tags.event = event.into();
     }
 
+    /// Sets the PGN tag for the site name.
     pub fn set_site(&mut self, site: impl Into<String>) {
-        self.site = site.into();
+        self.pgn_tags.site = site.into();
     }
 
+    /// Sets the PGN tag for the date of the game.
     pub fn set_date(&mut self, date: impl Into<String>) {
-        self.date = date.into();
+        self.pgn_tags.date = date.into();
     }
 
+    /// Sets the PGN tag for the round of the game.
     pub fn set_round(&mut self, round: impl Into<String>) {
-        self.round = round.into();
+        self.pgn_tags.round = round.into();
     }
 
+    /// Sets the PGN tag for the name of the player with the white pieces.
     pub fn set_white(&mut self, white: impl Into<String>) {
-        self.white = white.into();
+        self.pgn_tags.white = white.into();
     }
 
+    /// Sets the PGN tag for the name of the player with the black pieces.
     pub fn set_black(&mut self, black: impl Into<String>) {
-        self.black = black.into();
+        self.pgn_tags.black = black.into();
     }
 
-    pub fn add_tag(
-        &mut self,
-        name: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Result<(), String> {
+    /// Sets a PGN tag, replacing any existing tag with the same name.
+    /// Setting the `"Result"` tag has no effect, as the result is determined by the game state.
+    pub fn set_tag(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
-        if matches!(
-            name.as_str(),
-            "Event" | "Site" | "Date" | "Round" | "White" | "Black" | "Result"
-        ) {
-            return Err(format!("The tag '{name}' belongs to the Seven Tag Roster."));
+        let value = value.into();
+
+        match name.as_str() {
+            "Event" => self.pgn_tags.event = value,
+            "Site" => self.pgn_tags.site = value,
+            "Date" => self.pgn_tags.date = value,
+            "Round" => self.pgn_tags.round = value,
+            "White" => self.pgn_tags.white = value,
+            "Black" => self.pgn_tags.black = value,
+            "Result" => {}
+            _ => {
+                if let Some((_, existing_value)) = self
+                    .pgn_tags
+                    .additional
+                    .iter_mut()
+                    .find(|(tag, _)| tag == &name)
+                {
+                    *existing_value = value;
+                } else {
+                    self.pgn_tags.additional.push((name, value));
+                }
+            }
         }
-        if self.tags.iter().any(|(tag, _)| tag == &name) {
-            return Err(format!("Duplicate PGN tag: {name}"));
-        }
-        self.tags.push((name, value.into()));
-        Ok(())
     }
 
-    pub fn to_pgn(&self) -> Result<String, String> {
-        let result = self
-            .result
-            .ok_or_else(|| "Cannot export an unfinished game as PGN.".to_string())?;
-        let result_text = match result {
-            GameResult::WhiteWin => "1-0",
-            GameResult::BlackWin => "0-1",
-            GameResult::Draw => "1/2-1/2",
+    /// Converts the game to a PGN string representation.
+    pub fn to_pgn(&self) -> String {
+        let result_text = match self.result {
+            Some(GameResult::WhiteWin) => "1-0",
+            Some(GameResult::BlackWin) => "0-1",
+            Some(GameResult::Draw) => "1/2-1/2",
+            None => "*",
         };
 
         let mut pgn = String::new();
         for (name, value) in [
-            ("Event", self.event.as_str()),
-            ("Site", self.site.as_str()),
-            ("Date", self.date.as_str()),
-            ("Round", self.round.as_str()),
-            ("White", self.white.as_str()),
-            ("Black", self.black.as_str()),
+            ("Event", self.pgn_tags.event.as_str()),
+            ("Site", self.pgn_tags.site.as_str()),
+            ("Date", self.pgn_tags.date.as_str()),
+            ("Round", self.pgn_tags.round.as_str()),
+            ("White", self.pgn_tags.white.as_str()),
+            ("Black", self.pgn_tags.black.as_str()),
             ("Result", result_text),
         ] {
             pgn.push_str(&format!("[{name} \"{}\"]\n", escape_pgn_value(value)));
         }
-        for (name, value) in &self.tags {
+        for (name, value) in &self.pgn_tags.additional {
             pgn.push_str(&format!("[{name} \"{}\"]\n", escape_pgn_value(value)));
         }
         pgn.push('\n');
@@ -205,7 +243,7 @@ impl Game {
             }
         }
         pgn.push_str(result_text);
-        Ok(pgn)
+        pgn
     }
 
     fn update_legal_moves(&mut self) {
@@ -230,25 +268,46 @@ impl Game {
     }
 }
 
+/// Why a SAN string did not resolve to a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SanError {
+    /// The SAN string is not valid in form.
+    Invalid,
+    /// The SAN names a move that is not legal in this position.
+    Illegal,
+    /// The SAN is legal in form but matches more than one move.
+    Ambiguous,
+}
+
+impl std::fmt::Display for SanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => write!(f, "SAN string is not valid in form"),
+            Self::Illegal => write!(f, "SAN names a move that is not legal in this position"),
+            Self::Ambiguous => write!(f, "SAN is legal in form but matches more than one move"),
+        }
+    }
+}
+
+impl std::error::Error for SanError {}
+
 impl Move {
-    pub fn from_san(san: &str, board: &Board) -> Result<Self, String> {
+    /// Parses a SAN string and returns the corresponding Move if it is valid and legal on the given board.
+    /// Returns an error if the SAN is invalid or illegal.
+    pub fn from_san(san: &str, board: &Board) -> Result<Self, SanError> {
         let mut san = san.trim();
         if san.is_empty() {
-            return Err("SAN move cannot be empty.".to_string());
+            return Err(SanError::Invalid);
         }
         san = san.trim_end_matches(['+', '#']);
 
-        // Castling is the one move whose destination follows from the board alone,
-        // so it can be constructed directly. Legality decides whether it is allowed.
+        // Castling moves are consructed directly and checked for legality
         if let Some(kingside) = match san {
             "O-O" | "0-0" => Some(true),
             "O-O-O" | "0-0-0" => Some(false),
             _ => None,
         } {
-            let king_index = board
-                .kings(board.side_to_move())
-                .lsb_index()
-                .expect("King should always be on the board.");
+            let king_index = board.king_index(board.side_to_move());
             let destination = if kingside {
                 king_index + 2
             } else {
@@ -261,7 +320,7 @@ impl Move {
             );
             return match board.legal_moves().contains(&mv) {
                 true => Ok(mv),
-                false => Err(format!("Invalid or illegal SAN move: {san}")),
+                false => Err(SanError::Illegal),
             };
         }
 
@@ -270,18 +329,26 @@ impl Move {
         if let Some((body, promo)) = san.split_once('=') {
             let mut chars = promo.chars();
             match (chars.next(), chars.next()) {
-                (Some(c), None) => promotion = Some(promotion_piece(c as u8)?),
-                _ => return Err(format!("Invalid promotion in SAN move: {san}")),
+                (Some(c), None) => {
+                    promotion = Some(match c {
+                        'Q' => PieceType::Queen,
+                        'R' => PieceType::Rook,
+                        'B' => PieceType::Bishop,
+                        'N' => PieceType::Knight,
+                        _ => return Err(SanError::Invalid),
+                    })
+                }
+                _ => return Err(SanError::Invalid),
             }
             san = body;
         }
 
         // the last two characters must be the destination square.
         if san.len() < 2 {
-            return Err(format!("Invalid SAN move: {san}"));
+            return Err(SanError::Invalid);
         }
         let (head, destination) = san.split_at(san.len() - 2);
-        let to = Square::from_algebraic(destination)?;
+        let to = Square::from_algebraic(destination).map_err(|_| SanError::Invalid)?;
 
         // the remaining head consists of an optional piece letter,
         // optional disambiguation (file and/or rank of the origin square),
@@ -320,12 +387,11 @@ impl Move {
                 b'x' => {} // capture marker; it carries no information we need
                 b'a'..=b'h' if from_file.is_none() => from_file = Some(b - b'a'),
                 b'1'..=b'8' if from_rank.is_none() => from_rank = Some(b - b'1'),
-                _ => return Err(format!("Invalid SAN move: {san}")),
+                _ => return Err(SanError::Invalid),
             }
         }
 
-        // Every legal move of this piece type reaching this square, before the
-        // disambiguation in the SAN is applied.
+        // Disambiguation
         let candidates: Vec<Move> = movers_to(board, piece_type, to)
             .into_iter()
             .filter(|mv| mv.promotion() == promotion)
@@ -335,15 +401,16 @@ impl Move {
 
         match candidates.as_slice() {
             [mv] => Ok(*mv),
-            [] => Err(format!("Invalid or illegal SAN move: {san}")),
-            _ => Err(format!("Ambiguous SAN move: {san}")),
+            [] => Err(SanError::Illegal),
+            _ => Err(SanError::Ambiguous),
         }
     }
 
-    // ignores check annotations
-    pub fn to_san(&self, board: &Board) -> Result<String, String> {
+    /// Converts a Move to its proper SAN string representation.
+    /// Returns an error if the move is illegal on the given board.
+    pub fn to_san(&self, board: &Board) -> Result<String, IllegalMove> {
         if !board.legal_moves().contains(self) {
-            return Err(format!("Illegal move: {self}"));
+            return Err(IllegalMove);
         }
 
         let piece_type = board
@@ -354,7 +421,7 @@ impl Move {
             .piece_at(self.dest())
             .is_some_and(|piece| piece.color != board.side_to_move());
 
-        // The king moving two squares is castling, and nothing else.
+        // Castling moves
         if piece_type == PieceType::King && self.source().index().abs_diff(self.dest().index()) == 2
         {
             return Ok(match self.dest().index() > self.source().index() {
@@ -369,8 +436,7 @@ impl Move {
         if piece_type != PieceType::Pawn {
             notation.push(piece_letter(piece_type));
 
-            // Only the moves of the same piece type reaching the same square compete for
-            // the source square, so they are what disambiguation must distinguish.
+            // Disambiguation
             let alternatives: Vec<Move> = movers_to(board, piece_type, self.dest())
                 .into_iter()
                 .filter(|mv| mv.source() != self.source())
@@ -428,16 +494,6 @@ const fn piece_letter(piece_type: PieceType) -> char {
         PieceType::Bishop => 'B',
         PieceType::Knight => 'N',
         PieceType::Pawn => 'P',
-    }
-}
-
-fn promotion_piece(character: u8) -> Result<PieceType, String> {
-    match character {
-        b'Q' => Ok(PieceType::Queen),
-        b'R' => Ok(PieceType::Rook),
-        b'B' => Ok(PieceType::Bishop),
-        b'N' => Ok(PieceType::Knight),
-        _ => Err("Invalid promotion piece in SAN move.".to_string()),
     }
 }
 

@@ -1,4 +1,0 @@
- - remove piecetype entirely *
- - active color -> side_to_move
- - rule_50 -> ???
- - 

@@ -329,7 +329,7 @@ fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
         if san.is_empty() {
             continue;
         }
-        let mv = Move::from_san(san, &board)?;
+        let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
         let record = RecordRSM::from_board(&board, mv.into(), result);
         records.extend_from_slice(&record.bytes);
         board.make_move_unchecked(mv);
@@ -379,7 +379,7 @@ fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), Stri
         let san = san.trim_end_matches(['!', '?']);
 
         // validate san
-        let mv = Move::from_san(san, &board)?;
+        let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
         // validate eval
         let eval = if let Some(mate) = eval.strip_prefix('#') {
             let mate = mate

@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     if is_engine_turn(&board) {
         match engine.start_search_async(&board.game.board().to_fen(), Some(ENGINE_MOVETIME_MS)) {
             Ok(()) => thinking = true,
-            Err(error) => status = error,
+            Err(error) => status = error.to_string(),
         }
     }
 
@@ -64,11 +64,11 @@ fn main() -> anyhow::Result<()> {
                             Some(ENGINE_MOVETIME_MS),
                         ) {
                             Ok(()) => thinking = true,
-                            Err(error) => status = error,
+                            Err(error) => status = error.to_string(),
                         }
                     }
                     match (stopped, status.is_empty()) {
-                        (Err(error), _) => status = error,
+                        (Err(error), _) => status = error.to_string(),
                         (Ok(_), true) => {
                             status = if board.flipped() {
                                 "New game — you play White.".to_owned()
@@ -125,11 +125,11 @@ fn main() -> anyhow::Result<()> {
                         .eval
                         .map(|score| format_eval(score, engine_color(&board)));
                     if let Err(error) = board.game.make_move(result.best_move) {
-                        status = error;
+                        status = error.to_string();
                     }
                 }
                 Ok(None) => {}
-                Err(error) => status = error,
+                Err(error) => status = error.to_string(),
             }
 
             board.enabled = !is_engine_turn(&board) && !thinking;
@@ -143,7 +143,7 @@ fn main() -> anyhow::Result<()> {
                     .start_search_async(&board.game.board().to_fen(), Some(ENGINE_MOVETIME_MS))
                 {
                     Ok(()) => thinking = true,
-                    Err(error) => status = error,
+                    Err(error) => status = error.to_string(),
                 }
             }
         });

@@ -14,6 +14,7 @@ pub const N_MOVE_INDICES: usize = N_NON_PROMOTION_MOVE_INDICES + N_PROMOTION_MOV
 pub trait Decodeable: Sized {
     /// Maximum number of bytes the type occupies when encoded.
     const MAX_SIZE: usize;
+    
     /// Reads up to `max` values of this type from the beginning of the given byte slice,
     /// returning a vector of the values and the number of bytes read.
     fn read_from_bytes(bytes: &[u8], max: usize) -> Result<(Vec<Self>, usize), String>;
@@ -29,10 +30,6 @@ pub trait DecodeableFixedSize: Sized {
 
     /// Fully decodes the record and checks the invariants a valid record must
     /// hold, returning a message describing the first violation.
-    ///
-    /// This is the single entry point dataset validation uses to decide
-    /// whether a record is sound, so every check a record type needs belongs
-    /// here rather than in the validator.
     fn validate(&self) -> Result<(), String>;
 }
 
@@ -103,7 +100,7 @@ impl RecordRSM {
                 GameResult::Draw => 1u8,
                 GameResult::WhiteWin => 2u8,
             };
-            let castling_rights = castling_rights.flipped().bits();
+            let castling_rights = castling_rights.mirrored().bits();
             bytes[32] = (side_to_move as u8) << 7 | (fifty_move_clock as u8);
             bytes[33] = castling_rights << 4 | repetition << 2 | result;
             bytes[34..36]
@@ -168,7 +165,8 @@ impl RecordRSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )?,
+            )
+            .map_err(|error| error.to_string())?,
             decoded.next_move,
             decoded.result,
         ))
@@ -188,7 +186,8 @@ impl RecordRSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )?,
+            )
+            .map_err(|error| error.to_string())?,
             decoded.side_to_move,
             decoded.next_move,
             decoded.result,
@@ -219,7 +218,7 @@ impl RecordRSM {
                 }
             }
             let fifty_move_clock = (bytes[32] & 0x7F) as u32;
-            let castling_rights = CastlingRights::from_bits(bytes[33] >> 4).flipped();
+            let castling_rights = CastlingRights::from_bits(bytes[33] >> 4).mirrored();
             let repetition_count = (bytes[33] >> 2) & 0b11;
             let result = match bytes[33] & 0b11 {
                 0 => GameResult::BlackWin,
@@ -390,7 +389,8 @@ impl RecordERSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )?,
+            )
+            .map_err(|error| error.to_string())?,
             decoded.next_move,
             decoded.eval,
             decoded.result,
@@ -410,7 +410,8 @@ impl RecordERSM {
                 decoded.castling_rights,
                 decoded.en_passant_square,
                 decoded.fifty_move_clock,
-            )?,
+            )
+            .map_err(|error| error.to_string())?,
             decoded.side_to_move,
             decoded.next_move,
             decoded.eval,
@@ -534,8 +535,9 @@ pub fn decode_move(index: usize) -> Result<Move, String> {
     }
 
     if index < N_NON_PROMOTION_MOVE_INDICES {
-        let source = Square::from_index((index / 64) as u8)?;
-        let dest = Square::from_index((index % 64) as u8)?;
+        // The range check above guarantees both indices are in 0..64.
+        let source = Square::from_index_unchecked(index / 64);
+        let dest = Square::from_index_unchecked(index % 64);
         return Ok(Move::new(source, dest, None));
     }
 
@@ -546,8 +548,9 @@ pub fn decode_move(index: usize) -> Result<Move, String> {
         2 => PieceType::Rook,
         _ => PieceType::Queen,
     };
-    let source = Square::new(6, (promotion / 4 / 8) as u8)?;
-    let dest = Square::new(7, (promotion / 4 % 8) as u8)?;
+    // A promotion index is 8 * 8 * 4, so both coordinates are in 0..8.
+    let source = Square::new_unchecked(6, (promotion / 4 / 8) as u8);
+    let dest = Square::new_unchecked(7, (promotion / 4 % 8) as u8);
     Ok(Move::new(source, dest, Some(piece)))
 }
 

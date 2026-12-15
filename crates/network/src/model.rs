@@ -60,6 +60,26 @@ pub const V1_2M_CONFIG: V1Config = V1Config {
     },
 };
 
+/// Based on Chessformer MAIA-5M, total 5,061,379 parameters
+pub const V1_5M_CONFIG: V1Config = V1Config {
+    d_model: 256,
+    n_blocks: 8,
+    block: GabEncoderBlockConfig {
+        d_model: 256,
+        n_heads: 8,
+        d_head: 32,
+        d_ff: 512,
+        d_1: None,
+        d_2: 64,
+        d_3: 64,
+    },
+    policy: PolicyHeadConfig { d_model: 256 },
+    value: ValueHeadConfig {
+        d_model: 256,
+        d_hidden: 128,
+    },
+};
+
 // Medium-sized model, total 20,699,683 parameters
 pub const V1_20M_CONFIG: V1Config = V1Config {
     d_model: 512,

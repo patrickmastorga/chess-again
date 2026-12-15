@@ -9,6 +9,6 @@ burn = { workspace = true, features = ["std", "flex"] }
 
 [features]
 default = []
-metal  = ["burn/metal", "burn/fusion", "burn/autotune"]
+metal  = ["burn/metal", "burn/fusion"]
 cuda   = ["burn/cuda", "burn/fusion", "burn/autotune"]
 webgpu = ["burn/webgpu", "burn/fusion", "burn/autotune"]

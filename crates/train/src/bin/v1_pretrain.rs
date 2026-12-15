@@ -7,9 +7,9 @@ use chess_again_train::{
 };
 
 const STEPS_PER_EPOCH: u64 = 1024;
-const EPOCHS: usize = 32;
-const BATCH_SIZE: usize = 512;
-const GRAD_ACCUMULATION: usize = 2;
+const EPOCHS: usize = 1;
+const BATCH_SIZE: usize = 1024;
+const GRAD_ACCUMULATION: usize = 1;
 
 fn config() -> V1PretrainConfig {
     let total_steps = (STEPS_PER_EPOCH * EPOCHS as u64) as usize;
@@ -20,7 +20,7 @@ fn config() -> V1PretrainConfig {
     V1PretrainConfig::new(V1_2M_CONFIG, v1_default_optimizer(), scheduler)
         .with_train_dir("data/train".to_string())
         .with_test_dir("data/validate".to_string())
-        .with_artifact_dir("artifacts/v1_2M_pretrain".to_string())
+        .with_artifact_dir("artifacts/v1_2M_pretrain_test7".to_string())
         .with_stream_workers(1)
         .with_batch_workers(1)
         .with_epochs(EPOCHS)

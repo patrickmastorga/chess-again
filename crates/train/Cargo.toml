@@ -11,13 +11,13 @@ anyhow = { workspace = true }
 burn = { workspace = true, features = ["std", "train", "dataset", "tui"] }
 
 [[bin]]
-name = "v1_2M_pretrain"
-path = "src/bin/v1_2M_pretrain.rs"
+name = "v1_pretrain"
+path = "src/bin/v1_pretrain.rs"
 
 # Run on Cluster with CUDA
 [[bin]]
-name = "v1_20M_pretrain"
-path = "src/bin/v1_20M_pretrain.rs"
+name = "v1_ddp_pretrain"
+path = "src/bin/v1_ddp_pretrain.rs"
 required-features = ["cuda"]
 
 [features]

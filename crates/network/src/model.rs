@@ -1,23 +1,11 @@
-// V1 MODEL
-
-// INPUT: (64, 20)
-// per token:
-//  - dims 0 - 11 zero/one-hot piece value
-//  - dim 12 en passant target marker
-//  - dim 13 side to move
-//  - dims 14 - 17 castling rights
-//  - dim 18 repetition scalar
-//  - dim 19 fifty_move_clock scalar
-// Token positions are flipped so that the side-to-move is always at the bottom.
-// Dims 13-19 are identical on all 64 tokens
-// linear projection (64, 20) -> (64, d_model), shared across tokens.
-
-// TRUNK: n_blocks * gab encoder blocks
-
-// OUTPUT: policy head + wdl head
-
-// LOSS WEIGHTS:
-// policy 1.0, WDL 0.1, eval 0.1
+//! The V1 model: input projection, GAB encoder trunk and policy/value heads.
+//!
+//! This is a line-for-line port of `python/src/chess_again/network/model.py`.
+//! The two must stay exact copies of each other: they share architecture,
+//! parameter names, initialisation and forward-pass semantics, so that weights
+//! exported from the Python model load into this one unchanged. Any edit here
+//! has to be mirrored in the Python file, and vice versa. The shape comments
+//! throughout are load-bearing for that reason.
 
 use burn::config::Config;
 use burn::module::Module;
@@ -31,6 +19,9 @@ use crate::components::{
 
 pub const N_INPUT_FEATURES: usize = 20;
 
+/// Architecture hyperparameters for [`V1Model`].
+///
+/// Mirrors `V1Config` in `python/src/chess_again/network/model.py`.
 #[derive(Config, Debug)]
 pub struct V1Config {
     pub d_model: usize,
@@ -100,6 +91,11 @@ pub const V1_20M_CONFIG: V1Config = V1Config {
     },
 };
 
+/// The V1 network: input projection, GAB encoder trunk and the two heads.
+///
+/// Mirrors `V1Model` in `python/src/chess_again/network/model.py`. Parameter
+/// names must match the Python module exactly, since that is what lets
+/// `load_model` map an exported `state_dict` onto these fields.
 #[derive(Module, Debug)]
 pub struct V1Model {
     input_proj: Linear,
@@ -158,6 +154,8 @@ impl V1Model {
 }
 
 /// Per-head logits produced by one forward pass of [`V1Model`].
+///
+/// Mirrors `V1Output` in `python/src/chess_again/network/model.py`.
 #[derive(Debug, Clone)]
 pub struct V1Output {
     /// Flattened policy logits, `[B, 4352]`: the 4096 `source * 64 + dest`

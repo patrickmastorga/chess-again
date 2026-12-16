@@ -19,7 +19,7 @@ use std::thread;
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, bounded};
 
-use crate::dataloader::read_manifest;
+use crate::dataloader_old::read_manifest;
 use crate::encode::{DecodeableFixedSize, RecordError};
 use crate::read::read_chunk;
 

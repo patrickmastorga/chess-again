@@ -1,0 +1,86 @@
+use chess_again_core::{Board, Color};
+use chess_again_dataset::{N_MOVE_CODES, RECORD_RSM_SIZE, RecordRSM, encode_move};
+use crate::components::N_POLICY_CLASSES;
+
+const N_SQUARES: usize = 64;
+const N_INPUT_FEATURES: usize = 20;
+
+// The dataset stores each move as a move code, while the model predicts a
+// flattened policy vector. Here the two happen to coincide one-to-one, so a
+// move code is used directly as a policy index. This assert is what ties the
+// two vocabularies together; it is the only place that knows they coincide.
+const _: () = assert!(N_MOVE_CODES == N_POLICY_CLASSES);
+
+#[derive(Debug, Clone)]
+pub struct V1Batch {
+    // input of size [B, 64, 20]
+    pub input: Vec<f32>,
+    // policy illegal mask of size [B, 4352]: true where the index is not a
+    // legal move, so masked logits are excluded from the policy loss
+    pub policy_illegal_mask: Vec<bool>,
+    pub policy_targets: Vec<i32>,
+    pub wdl_targets: Vec<i32>,
+}
+
+pub fn batch(records: Vec<RecordRSM>) -> V1Batch {
+    let batch_size = records.len();
+    let mut input = Vec::with_capacity(batch_size * N_SQUARES * N_INPUT_FEATURES);
+    let mut policy_illegal_mask = vec![true; batch_size * N_POLICY_CLASSES];
+    let mut policy_targets: Vec<i32> = Vec::with_capacity(batch_size);
+    let mut wdl_targets: Vec<i32> = Vec::with_capacity(batch_size);
+
+    for (batch_index, record) in records.into_iter().enumerate() {
+        let (board, _, next_move, _) = record
+            .to_board_force_white()
+            .expect("training records must decode successfully");
+        // The normalized board has white to move, which is how the model
+        // and the policy indices are oriented.
+        input.extend(encode_input(&board, record.bytes));
+        mark_legal_moves(&board, batch_index, &mut policy_illegal_mask);
+        policy_targets.push(encode_move(next_move) as i32);
+        wdl_targets.push((record.bytes[33] & 0b11) as i32);
+    }
+
+    V1Batch {
+        input,
+        policy_illegal_mask,
+        policy_targets,
+        wdl_targets,
+    }
+}
+
+fn encode_input(board: &Board, bytes: [u8; RECORD_RSM_SIZE]) -> Vec<f32> {
+    let mut input = vec![0.0; N_SQUARES * N_INPUT_FEATURES];
+    for (square, piece) in board.pieces() {
+        let color_offset = match piece.color {
+            Color::White => 0,
+            Color::Black => 6,
+        };
+        input[square.index() * N_INPUT_FEATURES + color_offset + piece.piece_type as usize] = 1.0;
+    }
+    if let Some(square) = board.en_passant_square() {
+        input[square.index() * N_INPUT_FEATURES + 12] = 1.0;
+    }
+
+    let castling = board.castling_rights();
+    let repetition = ((bytes[33] >> 2) & 0b11) as f32 / 2.0;
+    let fifty_move_clock = board.fifty_move_clock() as f32 / 100.0;
+    for square in 0..N_SQUARES {
+        let offset = square * N_INPUT_FEATURES;
+        input[offset + 13] = 1.0;
+        input[offset + 14] = castling.kingside(Color::White) as u8 as f32;
+        input[offset + 15] = castling.queenside(Color::White) as u8 as f32;
+        input[offset + 16] = castling.kingside(Color::Black) as u8 as f32;
+        input[offset + 17] = castling.queenside(Color::Black) as u8 as f32;
+        input[offset + 18] = repetition;
+        input[offset + 19] = fifty_move_clock;
+    }
+    input
+}
+
+fn mark_legal_moves(board: &Board, batch_index: usize, policy_illegal_masks: &mut [bool]) {
+    for mv in board.legal_moves() {
+        let policy_index = encode_move(mv.into());
+        policy_illegal_masks[batch_index * N_POLICY_CLASSES + policy_index] = false;
+    }
+}

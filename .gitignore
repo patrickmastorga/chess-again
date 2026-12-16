@@ -30,3 +30,6 @@ dist/
 # --- Env / secrets ---
 .env
 .env.*
+
+# --- Models (TEMPORARY) ---
+models/

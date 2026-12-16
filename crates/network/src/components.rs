@@ -1,3 +1,12 @@
+//! Model components: the GAB attention machinery, encoder block and the heads.
+//!
+//! This is a line-for-line port of `python/src/chess_again/network/components.py`.
+//! The two must stay exact copies of each other: they share architecture,
+//! parameter names, initialisation and forward-pass semantics, so that weights
+//! exported from the Python model load into this one unchanged. Any edit here
+//! has to be mirrored in the Python file, and vice versa. The shape comments
+//! throughout are load-bearing for that reason.
+
 use burn::config::Config;
 use burn::module::Module;
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
@@ -20,26 +29,12 @@ pub const N_POLICY_CLASSES: usize = N_FROM_TO_POLICY_CLASSES + N_PROMOTION_POLIC
 pub const PROMOTION_OFFSET: usize = N_FROM_TO_POLICY_CLASSES;
 pub const N_WDL_CLASSES: usize = 3;
 
-// ENCODER BLOCK + GAB:
-//  - LayerNorm
-//  - 3 x linear projection -> (64, d_model) -> (64, n_head * d_head), (64, n_head * d_head), (64, n_head * d_head)
-//  - reshape each -> (n_heads, 64, d_head), n_heads x Q, n_heads x K, n_heads x V
-//  - scaled dot product n_heads x QK^T/sqrt(d_head) -> (n_heads, 64, 64)
-//  - GAB bias:
-//     - linear projection + flatten (64, d_model) -> (64, d_1) -> (64 * d_1,) OR mean-pool over tokens (64, d_model) -> (d_model,)
-//     - linear projection + GELU + LayerNorm (64 * d_1,) OR (d_model,) -> (d_2,)
-//     - linear projection + GELU + LayerNorm + unflatten (d_2,) -> (n_heads * d_3,) -> (n_heads, d_3)
-//     - linear projection + reshape -> (n_heads, d_3) -> (n_heads, 4096) -> (n_heads, 64, 64), shared across model
-//  - n_heads x softmax(scaled dot product + GAB bias) @ V -> (n_heads, 64, d_head)
-//  - reshape -> (64, n_heads * d_head) + linear projection -> (64, d_model)
-//  - residual connection
-//  - LayerNorm
-//  - linear projection + GELU + linear projection
-//  - residual connection
-
+/// Shared projection from `(B, H, d_3)` to the full `(B, H, S, S)` bias map.
+///
+/// Mirrors `GabTemplates` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Module, Debug)]
 pub struct GabTemplates {
-    /// Shared projection from d_3 to the full `(S, S)` bias map.
     bias: Linear,
 }
 
@@ -55,15 +50,18 @@ impl GabTemplates {
     /// # Shape
     /// - `templates`: `[B, H, D_GAB_TEMPLATES]`
     /// - returns: `[B, H, S, S]`
-    fn forward(&self, templates: Tensor<3>) -> Tensor<4> {
-        let [batch_size, n_heads, _d_templates] = templates.dims();
+    fn forward(&self, x: Tensor<3>) -> Tensor<4> {
+        let [batch_size, n_heads, _d_templates] = x.dims();
 
         // Per-head bias maps: [B, H, D3] -> [B, H, S*S] -> [B, H, S, S]
-        let bias = self.bias.forward(templates);
+        let bias = self.bias.forward(x);
         bias.reshape([batch_size, n_heads, N_SQUARES, N_SQUARES])
     }
 }
 
+/// Computes the per-head GAB bias from the attention input and shared templates.
+///
+/// Mirrors `GabHead` in `python/src/chess_again/network/components.py`.
 #[derive(Module, Debug)]
 pub struct GabHead {
     down_proj: Option<Linear>,
@@ -139,6 +137,8 @@ impl GabHead {
     }
 }
 
+/// Configuration for [`GabEncoderBlock`]. Mirrors `GabEncoderBlockConfig` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Config, Debug)]
 pub struct GabEncoderBlockConfig {
     pub d_model: usize,
@@ -154,6 +154,10 @@ pub struct GabEncoderBlockConfig {
     pub d_3: usize,
 }
 
+/// A pre-norm transformer encoder block with GAB attention.
+///
+/// Mirrors `GabEncoderBlock` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Module, Debug)]
 pub struct GabEncoderBlock {
     norm_attn: LayerNorm,
@@ -246,12 +250,8 @@ impl GabEncoderBlock {
     }
 }
 
-// POLICY HEAD:
-//  - scaled dot product with d = d_model -> (64, 64) from/to logits
-//  - linear projection on last-rank keys -> additive bias, 4 extra logits per penultimate->last-rank traversal
-//  - cross entropy loss
-//  - Note: moves are always from whites perspective
-
+/// Configuration for [`PolicyHead`]. Mirrors `PolicyHeadConfig` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Config, Debug)]
 pub struct PolicyHeadConfig {
     pub d_model: usize,
@@ -274,6 +274,10 @@ impl PolicyHeadConfig {
     }
 }
 
+/// Attention-based from-to policy head, with underpromotion biases.
+///
+/// Mirrors `PolicyHead` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Module, Debug)]
 pub struct PolicyHead {
     sq_from_proj: Linear,
@@ -330,18 +334,18 @@ impl PolicyHead {
     }
 }
 
-// VALUE HEAD:
-//  - mean-pool over tokens (64, d_model) -> (d_model,)
-//  - LayerNorm
-//  - linear projection + RELU (d_model,) -> (d_hidden,)
-//  - WDL logits linear projection (d_hidden,) -> (3,); cross entropy loss on game result
-
+/// Configuration for [`ValueHead`]. Mirrors `ValueHeadConfig` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Config, Debug)]
 pub struct ValueHeadConfig {
     pub d_model: usize,
     pub d_hidden: usize,
 }
 
+/// Value head: mean-pooled trunk features to win/draw/loss logits.
+///
+/// Mirrors `ValueHead` in
+/// `python/src/chess_again/network/components.py`.
 #[derive(Module, Debug)]
 pub struct ValueHead {
     norm: LayerNorm,

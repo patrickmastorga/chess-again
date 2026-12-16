@@ -18,10 +18,9 @@ dependencies = [
 ]
 
 [project.scripts]
-hello-rust = "chess_again.hello_rust:main"
-hello-torch = "chess_again.hello_torch:main"
 inference = "chess_again.inference:main"
 train = "chess_again.train:main"
+export-weights-test = "chess_again.export_weights_test:main"
 
 [tool.maturin]
 # The compiled extension is installed into the python package

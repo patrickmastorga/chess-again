@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "chess-again"
+version = "0.1.0"
+description = "A chess engine trained with AlphaZero-style self-play"
+readme = "README.md"
+authors = [
+    { name = "patrick", email = "patrickmastorga@gmail.com" },
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mlx>=0.32.5",
+    "numpy>=2.5.5",
+    "torch>=2.15.0",
+]
+
+[project.scripts]
+hello-rust = "chess_again.hello_rust:main"
+hello-torch = "chess_again.hello_torch:main"
+inference = "chess_again.inference:main"
+train = "chess_again.train:main"
+
+[tool.maturin]
+# The compiled extension is installed into the python package
+python-source = "python/src"
+module-name = "chess_again._rust"
+manifest-path = "crates/python/Cargo.toml"
+features = ["pyo3/extension-module"]
+
+[tool.uv]
+# Build this project (the maturin extension) rather than treating it as a
+# non-package project. Without this, `uv run` would not install the Rust half.
+package = true

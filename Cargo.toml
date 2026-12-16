@@ -8,6 +8,7 @@ members = [
     "crates/gui",
     "crates/network",
     "crates/train",
+    "crates/python",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ chess-again = { path = "crates/engine",  version = "0.1.0" }
 chess-again-gui = { path = "crates/gui",  version = "0.1.0" }
 chess-again-network = { path = "crates/network", version = "0.1.0" }
 chess-again-train = { path = "crates/train", version = "0.1.0" }
+chess-again-python = { path = "crates/python", version = "0.1.0" }
 # external
 anyhow = "1.0.104"
 burn = { version = "0.22", default-features = false }
@@ -34,5 +36,6 @@ crossbeam-channel = "0.5.17"
 eframe = "0.36.2"
 egui = "0.36.2"
 egui_extras = { version = "0.36.2", features = ["svg"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py313"] }
 rand = "0.10.3"
 zstd = "0.14.0"

@@ -1,0 +1,14 @@
+[package]
+name = "chess-again-python"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+# `cdylib` is the shared library Python imports (chess_again/_rust.abi3.so).
+name = "_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+chess-again-core = { workspace = true }
+pyo3 = { workspace = true }

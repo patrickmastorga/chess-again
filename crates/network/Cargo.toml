@@ -11,8 +11,8 @@ chess-again-dataset = { workspace = true }
 burn = { workspace = true }
 
 [[bin]]
-name = "load"
-path = "src/bin/load.rs"
+name = "load_test"
+path = "src/bin/load_test.rs"
 
 [features]
 default = []

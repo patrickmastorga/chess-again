@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -9,8 +9,7 @@ use zstd::stream::write::Encoder;
 
 use chess_again_core::{Board, GameResult, Move};
 
-use crate::encode::{RECORD_ERSM_SIZE, RECORD_RSM_SIZE, RecordERSM, RecordRSM};
-use crate::read::read_chunk;
+use crate::encode::{Encodeable, SINGLE_MOVE_RECORD_SIZE, SingleMoveRecord};
 
 const CHUNK_SIZE: usize = 4_194_304;
 const RECORD_BUFFER_CAPACITY: usize = CHUNK_SIZE >> 2;
@@ -24,20 +23,6 @@ pub struct Config {
     pub min_initial_time_seconds: u32,
     pub compression_level: i32,
     pub workers: usize,
-    /// When set, records carry the Stockfish evaluation and are written as
-    /// [`RecordERSM`]s; otherwise plain [`RecordRSM`]s are written.
-    pub eval: bool,
-}
-
-impl Config {
-    /// Number of bytes in one record for this configuration.
-    pub const fn record_size(&self) -> usize {
-        if self.eval {
-            RECORD_ERSM_SIZE
-        } else {
-            RECORD_RSM_SIZE
-        }
-    }
 }
 
 impl std::fmt::Display for Config {
@@ -56,9 +41,7 @@ impl std::fmt::Display for Config {
             self.min_initial_time_seconds
         )?;
         writeln!(f, "compression_level = {}", self.compression_level)?;
-        writeln!(f, "workers = {}", self.workers)?;
-        writeln!(f, "eval = {}", self.eval)?;
-        write!(f, "record_size = {}", self.record_size())
+        write!(f, "workers = {}", self.workers)
     }
 }
 
@@ -186,8 +169,20 @@ fn run_decompressor(inputs: &[PathBuf], chunk_tx: Sender<String>) -> Result<()> 
         let mut carried = 0usize;
 
         loop {
-            let filled = read_chunk(&mut decoder, &mut buf[carried..])
-                .with_context(|| format!("failed to read chunk from {name}"))?;
+            // Read into the space after any bytes carried over from the
+            // previous iteration, so those are preserved and `filled` can
+            // never push `total` past the end of the buffer.
+            let mut filled = 0;
+            while carried + filled < buf.len() {
+                match decoder.read(&mut buf[carried + filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        return Err(error).context(format!("failed to read chunk from {name}"));
+                    }
+                }
+            }
             let total = carried + filled;
 
             // A short read means the stream ended mid-chunk.
@@ -245,12 +240,7 @@ fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>)
             }
             games += 1;
             let game_start = records.len();
-            let parsed = if cfg.eval {
-                parse_movetext_eval(movetext, &mut records)
-            } else {
-                parse_movetext(movetext, &mut records)
-            };
-            if let Err(error) = parsed {
+            if let Err(error) = parse_movetext(movetext, &mut records) {
                 records.truncate(game_start);
                 games -= 1;
                 eprintln!("Failed to parse movetext: {error}\n{movetext}");
@@ -269,12 +259,7 @@ fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>)
 
 /// Returns `true` if the game meets the filtering criteria specified in the configuration.
 fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
-    // Only the eval parser needs evaluation annotations; the plain parser
-    // tolerates their absence (and their presence).
-    if cfg.eval && !movetext.contains("[%eval ") {
-        return false;
-    }
-
+    let _ = movetext;
     let mut white_elo = None;
     let mut black_elo = None;
     let mut initial_time_seconds = None;
@@ -311,10 +296,13 @@ fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
     )
 }
 
-/// Parses a lichess movetext, encoding each move into `RecordRSM` and appending to `records`.
+/// Parses a lichess movetext, encoding each move into a [`SingleMoveRecord`] and
+/// appending it to `records`.
 /// Returns an error if the movetext is invalid or contains unexpected formatting.
 fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
     let mut board = Board::starting();
+
+    let mut encoded = [0u8; SINGLE_MOVE_RECORD_SIZE];
 
     let result = match movetext.split_whitespace().last() {
         Some("1-0") => GameResult::WhiteWin,
@@ -341,8 +329,11 @@ fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
             continue;
         }
         let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
-        let record = RecordRSM::from_board(&board, mv.into(), result);
-        records.extend_from_slice(&record.bytes);
+        let record = SingleMoveRecord::from_board(&board, mv, result);
+        let written = record
+            .encode(&mut encoded)
+            .expect("the buffer is exactly one record wide");
+        records.extend_from_slice(&encoded[..written]);
         board.make_move_unchecked(mv);
     }
     Ok(())
@@ -365,60 +356,60 @@ fn strip_comments(movetext: &str) -> String {
 
 /// Parses a lichess movetext with evaluations, encoding each move into `RecordERSM` and appending to `records`.
 /// Returns an error if the movetext is invalid or contains unexpected formatting.
-fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
-    let mut board = Board::starting();
+// fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
+//     let mut board = Board::starting();
 
-    let result = match movetext.split_whitespace().last() {
-        Some("1-0") => GameResult::WhiteWin,
-        Some("0-1") => GameResult::BlackWin,
-        Some("1/2-1/2") => GameResult::Draw,
-        Some("*") => return Ok(()),
-        Some(result) => return Err(format!("Invalid or unfinished game result: {result}")),
-        None => return Err("Missing game result.".to_string()),
-    };
+//     let result = match movetext.split_whitespace().last() {
+//         Some("1-0") => GameResult::WhiteWin,
+//         Some("0-1") => GameResult::BlackWin,
+//         Some("1/2-1/2") => GameResult::Draw,
+//         Some("*") => return Ok(()),
+//         Some(result) => return Err(format!("Invalid or unfinished game result: {result}")),
+//         None => return Err("Missing game result.".to_string()),
+//     };
 
-    for move_text in movetext.split(". ").skip(1) {
-        // extract san and eval
-        let Some((san, after_san)) = move_text.split_once(char::is_whitespace) else {
-            return Err("Expected a comment after SAN move.".to_string());
-        };
-        let Some((_, eval)) = after_san.split_once("[%eval ") else {
-            break;
-        };
-        let Some((eval, _)) = eval.split_once(']') else {
-            return Err(format!("Invalid evaluation after SAN move: {san}"));
-        };
+//     for move_text in movetext.split(". ").skip(1) {
+//         // extract san and eval
+//         let Some((san, after_san)) = move_text.split_once(char::is_whitespace) else {
+//             return Err("Expected a comment after SAN move.".to_string());
+//         };
+//         let Some((_, eval)) = after_san.split_once("[%eval ") else {
+//             break;
+//         };
+//         let Some((eval, _)) = eval.split_once(']') else {
+//             return Err(format!("Invalid evaluation after SAN move: {san}"));
+//         };
 
-        let san = san.trim_end_matches(['!', '?']);
+//         let san = san.trim_end_matches(['!', '?']);
 
-        // validate san
-        let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
-        // validate eval
-        let eval = if let Some(mate) = eval.strip_prefix('#') {
-            let mate = mate
-                .parse::<i32>()
-                .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
-            if mate.is_negative() {
-                f32::NEG_INFINITY
-            } else {
-                f32::INFINITY
-            }
-        } else {
-            let eval = eval
-                .parse::<f32>()
-                .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
-            if !eval.is_finite() {
-                return Err(format!("Invalid evaluation after SAN move: {san}"));
-            }
-            eval * 100.0
-        };
+//         // validate san
+//         let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
+//         // validate eval
+//         let eval = if let Some(mate) = eval.strip_prefix('#') {
+//             let mate = mate
+//                 .parse::<i32>()
+//                 .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
+//             if mate.is_negative() {
+//                 f32::NEG_INFINITY
+//             } else {
+//                 f32::INFINITY
+//             }
+//         } else {
+//             let eval = eval
+//                 .parse::<f32>()
+//                 .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
+//             if !eval.is_finite() {
+//                 return Err(format!("Invalid evaluation after SAN move: {san}"));
+//             }
+//             eval * 100.0
+//         };
 
-        let record = RecordERSM::from_board(&board, mv.into(), eval, result);
-        records.extend_from_slice(&record.bytes);
-        board.make_move_unchecked(mv);
-    }
-    Ok(())
-}
+//         let record = RecordERSM::from_board(&board, mv.into(), eval, result);
+//         records.extend_from_slice(&record.bytes);
+//         board.make_move_unchecked(mv);
+//     }
+//     Ok(())
+// }
 
 /// Writes the encoded records to shard files according to the configuration.
 fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
@@ -436,13 +427,12 @@ fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
                 shard = Some(Shard::new(path, cfg.compression_level)?);
             }
 
-            let record_size = cfg.record_size();
             let current = shard.as_mut().expect("shard was created above");
-            let current_records = current.size / record_size as u64;
+            let current_records = current.size / SINGLE_MOVE_RECORD_SIZE as u64;
             let remaining_records = (cfg.records_per_shard - current_records) as usize;
-            let available_records = (records.len() - offset) / record_size;
+            let available_records = (records.len() - offset) / SINGLE_MOVE_RECORD_SIZE;
             let count = remaining_records.min(available_records);
-            let byte_count = count * record_size;
+            let byte_count = count * SINGLE_MOVE_RECORD_SIZE;
             current.write(&records[offset..offset + byte_count])?;
             offset += byte_count;
             records_written += count as u64;
@@ -477,7 +467,7 @@ fn write_manifest(cfg: &Config, entries: &[(PathBuf, u64)]) -> Result<()> {
             .file_name()
             .expect("shard path must include a filename")
             .to_string_lossy();
-        let records = size / cfg.record_size() as u64;
+        let records = size / SINGLE_MOVE_RECORD_SIZE as u64;
         writeln!(file, "{filename},{records}")?;
     }
     file.flush()
@@ -517,9 +507,6 @@ fn write_meta(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DecodeableFixedSize;
-    use crate::encode::RECORD_RSM_SIZE;
-
     const MOVETEXT_WITH_CLOCKS: &str = "1. e4 { [%clk 0:10:00] } 1... e5 { [%clk 0:10:00] } 2. Nf3 { [%clk 0:09:59] } 2... Nc6 { [%clk 0:09:59] } 3. Bb5 { [%clk 0:09:58] } 3... a6 1/2-1/2";
 
     const MOVETEXT_WITH_EVALS: &str = "1. e4 { [%eval 0.18] [%clk 0:01:00] } 1... e5 { [%eval 0.22] [%clk 0:01:00] } 2. Nf3?! { [%eval 0.69] [%clk 0:01:00] } 1-0";
@@ -643,14 +630,14 @@ mod tests {
         let mut records = Vec::new();
         parse_movetext(MOVETEXT_WITH_CLOCKS, &mut records).expect("movetext should parse");
         // Six plies, each one 36-byte record.
-        assert_eq!(records.len(), 6 * RECORD_RSM_SIZE);
+        assert_eq!(records.len(), 6 * SINGLE_MOVE_RECORD_SIZE);
     }
 
     #[test]
     fn parses_movetext_with_evals_too() {
         let mut records = Vec::new();
         parse_movetext(MOVETEXT_WITH_EVALS, &mut records).expect("movetext should parse");
-        assert_eq!(records.len(), 3 * RECORD_RSM_SIZE);
+        assert_eq!(records.len(), 3 * SINGLE_MOVE_RECORD_SIZE);
     }
 
     #[test]
@@ -661,7 +648,7 @@ mod tests {
             "1. e4 { [%clk 0:10:00] } 1... e5 2. Nf3 2... Nc6 3. Bc4 3... Bc5 4. 0-0 1-0";
         let mut records = Vec::new();
         parse_movetext(movetext, &mut records).expect("movetext should parse");
-        assert_eq!(records.len(), 7 * RECORD_RSM_SIZE);
+        assert_eq!(records.len(), 7 * SINGLE_MOVE_RECORD_SIZE);
     }
 
     #[test]
@@ -682,40 +669,5 @@ mod tests {
         let mut records = Vec::new();
         // Qh5 cannot follow e4/e5/Ke2 style nonsense; use a clearly illegal SAN.
         assert!(parse_movetext("1. e4 e5 2. Qz9 1-0", &mut records).is_err());
-    }
-
-    #[test]
-    fn eval_parser_still_reads_evals() {
-        let mut records = Vec::new();
-        parse_movetext_eval(MOVETEXT_WITH_EVALS, &mut records).expect("movetext should parse");
-        assert_eq!(records.len(), 3 * RECORD_ERSM_SIZE);
-        let record = RecordERSM::from_bytes(&records[..RECORD_ERSM_SIZE]);
-        record.decode().expect("record should decode");
-    }
-
-    #[test]
-    fn eval_parser_requires_evals() {
-        // The eval parser stops as soon as it runs out of eval comments, which
-        // is why the clock-only movetext yields no records.
-        let mut records = Vec::new();
-        parse_movetext_eval(MOVETEXT_WITH_CLOCKS, &mut records).expect("movetext should parse");
-        assert!(records.is_empty());
-    }
-
-    #[test]
-    fn record_size_follows_the_eval_flag() {
-        let mut cfg = Config {
-            inputs: Vec::new(),
-            out_dir: PathBuf::new(),
-            records_per_shard: 1,
-            min_elo: 0,
-            min_initial_time_seconds: 0,
-            compression_level: 1,
-            workers: 1,
-            eval: true,
-        };
-        assert_eq!(cfg.record_size(), RECORD_ERSM_SIZE);
-        cfg.eval = false;
-        assert_eq!(cfg.record_size(), RECORD_RSM_SIZE);
     }
 }

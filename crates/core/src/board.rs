@@ -41,6 +41,14 @@ impl Piece {
     pub const fn new(piece_type: PieceType, color: Color) -> Self {
         Self { piece_type, color }
     }
+
+    /// Returns a piece with the same type but the opposite color.
+    pub fn mirrored(&self) -> Self {
+        Self {
+            piece_type: self.piece_type,
+            color: self.color.opposite(),
+        }
+    }
 }
 
 /// Why a [`Square`] could not be constructed.
@@ -182,9 +190,9 @@ impl std::error::Error for UciMoveError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Move {
-    source: Square,
-    dest: Square,
-    promotion: Option<PieceType>,
+    pub source: Square,
+    pub dest: Square,
+    pub promotion: Option<PieceType>,
 }
 
 impl Move {
@@ -276,11 +284,12 @@ impl Display for Move {
 
         if let Some(piece_type) = self.promotion() {
             let promotion = match piece_type {
+                PieceType::Pawn => 'p',
                 PieceType::Knight => 'n',
                 PieceType::Bishop => 'b',
                 PieceType::Rook => 'r',
                 PieceType::Queen => 'q',
-                PieceType::Pawn | PieceType::King => return Err(std::fmt::Error),
+                PieceType::King => 'k',
             };
             write!(f, "{promotion}")?;
         }
@@ -484,10 +493,14 @@ impl Board {
 
         // one king of each color
         if board.kings(Color::White).count() != 1 {
-            return Err(BoardError::KingCount { color: Color::White });
+            return Err(BoardError::KingCount {
+                color: Color::White,
+            });
         }
         if board.kings(Color::Black).count() != 1 {
-            return Err(BoardError::KingCount { color: Color::Black });
+            return Err(BoardError::KingCount {
+                color: Color::Black,
+            });
         }
         let white_king_index = board
             .kings(Color::White)
@@ -502,30 +515,34 @@ impl Board {
         if board.castling_rights().kingside(Color::White)
             && (white_king_index != 4 || !board.rooks(Color::White).contains(7))
         {
-            return Err(
-                BoardError::InvalidCastlingRight { color: Color::White, kingside: true }
-            );
+            return Err(BoardError::InvalidCastlingRight {
+                color: Color::White,
+                kingside: true,
+            });
         }
         if board.castling_rights().queenside(Color::White)
             && (white_king_index != 4 || !board.rooks(Color::White).contains(0))
         {
-            return Err(
-                BoardError::InvalidCastlingRight { color: Color::White, kingside: false }
-            );
+            return Err(BoardError::InvalidCastlingRight {
+                color: Color::White,
+                kingside: false,
+            });
         }
         if board.castling_rights().kingside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(63))
         {
-            return Err(
-                BoardError::InvalidCastlingRight { color: Color::Black, kingside: true }
-            );
+            return Err(BoardError::InvalidCastlingRight {
+                color: Color::Black,
+                kingside: true,
+            });
         }
         if board.castling_rights().queenside(Color::Black)
             && (black_king_index != 60 || !board.rooks(Color::Black).contains(56))
         {
-            return Err(
-                BoardError::InvalidCastlingRight { color: Color::Black, kingside: false }
-            );
+            return Err(BoardError::InvalidCastlingRight {
+                color: Color::Black,
+                kingside: false,
+            });
         }
 
         // en passant square is valid
@@ -544,9 +561,7 @@ impl Board {
                     (source, destination, Color::White)
                 }
                 _ => {
-                    return Err(
-                        BoardError::EnPassant
-                    );
+                    return Err(BoardError::EnPassant);
                 }
             };
             // validate that the pawn double jump could have occured on the last move
@@ -555,9 +570,7 @@ impl Board {
                 || board.all_pieces().contains(en_passant_index)
                 || !board.pawns(color.opposite()).contains(destination)
             {
-                return Err(
-                    BoardError::EnPassant
-                );
+                return Err(BoardError::EnPassant);
             }
         }
 
@@ -668,7 +681,7 @@ impl Board {
     }
 
     /// Returns the number of times the current position is recorded in the board's history
-    pub fn repetition_count(&self) -> u32 {
+    pub fn repetition_count(&self) -> usize {
         let current_zobrist = self.zobrist();
         let history_length = (self.fifty_move_clock() as usize + 1).min(self.metadata.len());
         self.metadata
@@ -676,7 +689,7 @@ impl Board {
             .rev()
             .take(history_length)
             .filter(|metadata| metadata.zobrist == current_zobrist)
-            .count() as u32
+            .count()
     }
 
     /// Returns true if the position is a draw due to insufficient material, false otherwise.
@@ -780,14 +793,20 @@ impl Board {
         // Handle the move
         let captured_piece = match (moving_piece, mv.promotion()) {
             // Promotion move
-            (PieceType::Pawn, Some(promoted_to)) => {
+            (PieceType::Pawn, Some(promoted_to))
+                if !matches!(promoted_to, PieceType::Pawn | PieceType::King) =>
+            {
                 *self.fifty_move_clock_mut() = 0;
                 let captured_piece = self
                     .piece_at_index(destination)
                     .map(|piece| piece.piece_type);
                 if let Some(captured_piece) = captured_piece {
                     self.remove_piece(captured_piece, opponent_color, destination);
-                    self.revoke_castling_rights_for_piece(captured_piece, destination);
+                    self.revoke_castling_rights_for_piece(
+                        captured_piece,
+                        opponent_color,
+                        destination,
+                    );
                 }
                 self.remove_piece(PieceType::Pawn, friendly_color, source);
                 self.put_piece(promoted_to, friendly_color, destination);
@@ -820,7 +839,7 @@ impl Board {
             }
             // Regular move
             _ => {
-                self.revoke_castling_rights_for_piece(moving_piece, source);
+                self.revoke_castling_rights_for_piece(moving_piece, friendly_color, source);
                 let captured_piece = self
                     .piece_at_index(destination)
                     .map(|piece| piece.piece_type);
@@ -833,7 +852,11 @@ impl Board {
                 if let Some(captured_piece) = captured_piece {
                     *self.fifty_move_clock_mut() = 0;
                     self.remove_piece(captured_piece, opponent_color, destination);
-                    self.revoke_castling_rights_for_piece(captured_piece, destination);
+                    self.revoke_castling_rights_for_piece(
+                        captured_piece,
+                        opponent_color,
+                        destination,
+                    );
                 }
                 self.remove_piece(moving_piece, friendly_color, source);
                 self.put_piece(moving_piece, friendly_color, destination);
@@ -955,20 +978,26 @@ impl Board {
         }
     }
 
-    fn revoke_castling_rights_for_piece(&mut self, piece_type: PieceType, square: usize) {
-        match (piece_type, square) {
-            (PieceType::King, 4) => {
+    /// Revokes the castling rights a piece's departure or capture removes.
+    fn revoke_castling_rights_for_piece(
+        &mut self,
+        piece_type: PieceType,
+        color: Color,
+        index: usize,
+    ) {
+        match (piece_type, color, index) {
+            (PieceType::King, Color::White, 4) => {
                 self.set_kingside_castling(Color::White, false);
                 self.set_queenside_castling(Color::White, false);
             }
-            (PieceType::King, 60) => {
+            (PieceType::King, Color::Black, 60) => {
                 self.set_kingside_castling(Color::Black, false);
                 self.set_queenside_castling(Color::Black, false);
             }
-            (PieceType::Rook, 0) => self.set_queenside_castling(Color::White, false),
-            (PieceType::Rook, 7) => self.set_kingside_castling(Color::White, false),
-            (PieceType::Rook, 56) => self.set_queenside_castling(Color::Black, false),
-            (PieceType::Rook, 63) => self.set_kingside_castling(Color::Black, false),
+            (PieceType::Rook, Color::White, 0) => self.set_queenside_castling(Color::White, false),
+            (PieceType::Rook, Color::White, 7) => self.set_kingside_castling(Color::White, false),
+            (PieceType::Rook, Color::Black, 56) => self.set_queenside_castling(Color::Black, false),
+            (PieceType::Rook, Color::Black, 63) => self.set_kingside_castling(Color::Black, false),
             _ => {}
         }
     }

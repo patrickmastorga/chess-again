@@ -10,13 +10,12 @@ chess-again-dataset = { workspace = true }
 chess-again-gui = { workspace = true }
 
 anyhow = { workspace = true }
-burn = { workspace = true, features = ["std", "dataset", "flex"] }
 clap = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 
 [[bin]]
-name = "cata-viz"
+name = "data-viz"
 path = "src/bin/data-viz.rs"
 
 [[bin]]

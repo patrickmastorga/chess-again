@@ -16,10 +16,6 @@ struct Args {
     input: Vec<PathBuf>,
     #[arg(short, long)]
     out_dir: PathBuf,
-    /// Write RecordERSMs carrying the Stockfish evaluation. When false, plain
-    /// RecordRSMs are written and the movetext does not need eval comments.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    eval: bool,
     #[arg(long, default_value_t = 4_194_304)]
     records_per_shard: u64,
     #[arg(long, default_value_t = 2000)]
@@ -51,7 +47,6 @@ fn main() -> Result<()> {
         min_initial_time_seconds: args.min_initial_time_seconds,
         compression_level: args.compression_level,
         workers,
-        eval: args.eval,
     };
     run(config)
 }

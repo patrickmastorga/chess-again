@@ -1,6 +1,6 @@
-use chess_again_core::{Board, Color};
-use chess_again_dataset::{N_MOVE_CODES, RECORD_RSM_SIZE, RecordRSM, encode_move};
 use crate::components::N_POLICY_CLASSES;
+use chess_again_core::{Board, Color, GameResult};
+use chess_again_dataset::{N_MOVE_CODES, SingleMoveRecord, encode_move};
 
 const N_SQUARES: usize = 64;
 const N_INPUT_FEATURES: usize = 20;
@@ -22,7 +22,7 @@ pub struct V1Batch {
     pub wdl_targets: Vec<i32>,
 }
 
-pub fn batch(records: Vec<RecordRSM>) -> V1Batch {
+pub fn batch(records: Vec<SingleMoveRecord>) -> V1Batch {
     let batch_size = records.len();
     let mut input = Vec::with_capacity(batch_size * N_SQUARES * N_INPUT_FEATURES);
     let mut policy_illegal_mask = vec![true; batch_size * N_POLICY_CLASSES];
@@ -30,15 +30,13 @@ pub fn batch(records: Vec<RecordRSM>) -> V1Batch {
     let mut wdl_targets: Vec<i32> = Vec::with_capacity(batch_size);
 
     for (batch_index, record) in records.into_iter().enumerate() {
-        let (board, _, next_move, _) = record
-            .to_board_force_white()
+        let (board, next_move, result) = record
+            .to_board(false)
             .expect("training records must decode successfully");
-        // The normalized board has white to move, which is how the model
-        // and the policy indices are oriented.
-        input.extend(encode_input(&board, record.bytes));
+        input.extend(encode_input(&board, &record));
         mark_legal_moves(&board, batch_index, &mut policy_illegal_mask);
         policy_targets.push(encode_move(next_move) as i32);
-        wdl_targets.push((record.bytes[33] & 0b11) as i32);
+        wdl_targets.push(wdl_index(result));
     }
 
     V1Batch {
@@ -49,7 +47,16 @@ pub fn batch(records: Vec<RecordRSM>) -> V1Batch {
     }
 }
 
-fn encode_input(board: &Board, bytes: [u8; RECORD_RSM_SIZE]) -> Vec<f32> {
+/// Index of a result in the value head's output, relative to the side to move.
+fn wdl_index(result: GameResult) -> i32 {
+    match result {
+        GameResult::WhiteWin => 0,
+        GameResult::Draw => 1,
+        GameResult::BlackWin => 2,
+    }
+}
+
+fn encode_input(board: &Board, record: &SingleMoveRecord) -> Vec<f32> {
     let mut input = vec![0.0; N_SQUARES * N_INPUT_FEATURES];
     for (square, piece) in board.pieces() {
         let color_offset = match piece.color {
@@ -63,7 +70,7 @@ fn encode_input(board: &Board, bytes: [u8; RECORD_RSM_SIZE]) -> Vec<f32> {
     }
 
     let castling = board.castling_rights();
-    let repetition = ((bytes[33] >> 2) & 0b11) as f32 / 2.0;
+    let repetition = record.repetition_count as f32 / 2.0;
     let fifty_move_clock = board.fifty_move_clock() as f32 / 100.0;
     for square in 0..N_SQUARES {
         let offset = square * N_INPUT_FEATURES;

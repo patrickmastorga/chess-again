@@ -1726,7 +1726,9 @@ dependencies = [
 name = "chess-again-python"
 version = "0.1.0"
 dependencies = [
- "chess-again-core",
+ "chess-again-dataset",
+ "chess-again-network",
+ "numpy",
  "pyo3",
 ]
 
@@ -5415,6 +5417,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "numpy"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa0b9111761885449e894981fa8051dcf69e0bd114aecbd4bcdd830b6be4ed92"
+dependencies = [
+ "libc",
+ "ndarray 0.17.2",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "pyo3",
+ "pyo3-build-config",
+ "rustc-hash 2.1.4",
 ]
 
 [[package]]

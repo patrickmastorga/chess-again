@@ -15,19 +15,22 @@ const _: () = assert!(N_MOVE_CODES == N_POLICY_CLASSES);
 pub struct V1Batch {
     // input of size [B, 64, 20]
     pub input: Vec<f32>,
-    // policy illegal mask of size [B, 4352]: true where the index is not a
-    // legal move, so masked logits are excluded from the policy loss
+    // policy illegal mask of size [B, 4352]: 1 where the index is an illegal move,
+    // so masked logits are excluded from the policy loss.
     pub policy_illegal_mask: Vec<bool>,
-    pub policy_targets: Vec<i32>,
-    pub wdl_targets: Vec<i32>,
+    // output policy targets of size [B], each an index into the policy vector.
+    // `i64` because that is the dtype `cross_entropy` requires of its targets.
+    pub policy_targets: Vec<i64>,
+    // output WDL targets of size [B], each an index into the value head's output
+    pub wdl_targets: Vec<i64>,
 }
 
 pub fn batch(records: Vec<SingleMoveRecord>) -> V1Batch {
     let batch_size = records.len();
     let mut input = Vec::with_capacity(batch_size * N_SQUARES * N_INPUT_FEATURES);
     let mut policy_illegal_mask = vec![true; batch_size * N_POLICY_CLASSES];
-    let mut policy_targets: Vec<i32> = Vec::with_capacity(batch_size);
-    let mut wdl_targets: Vec<i32> = Vec::with_capacity(batch_size);
+    let mut policy_targets: Vec<i64> = Vec::with_capacity(batch_size);
+    let mut wdl_targets: Vec<i64> = Vec::with_capacity(batch_size);
 
     for (batch_index, record) in records.into_iter().enumerate() {
         let (board, next_move, result) = record
@@ -35,7 +38,7 @@ pub fn batch(records: Vec<SingleMoveRecord>) -> V1Batch {
             .expect("training records must decode successfully");
         input.extend(encode_input(&board, &record));
         mark_legal_moves(&board, batch_index, &mut policy_illegal_mask);
-        policy_targets.push(encode_move(next_move) as i32);
+        policy_targets.push(encode_move(next_move) as i64);
         wdl_targets.push(wdl_index(result));
     }
 
@@ -48,7 +51,7 @@ pub fn batch(records: Vec<SingleMoveRecord>) -> V1Batch {
 }
 
 /// Index of a result in the value head's output, relative to the side to move.
-fn wdl_index(result: GameResult) -> i32 {
+fn wdl_index(result: GameResult) -> i64 {
     match result {
         GameResult::WhiteWin => 0,
         GameResult::Draw => 1,

@@ -18,8 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-inference = "chess_again.inference:main"
-train = "chess_again.train:main"
+bench = "chess_again.bench:main"
 export-weights-test = "chess_again.export_weights_test:main"
 
 [tool.maturin]

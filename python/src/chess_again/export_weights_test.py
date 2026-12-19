@@ -29,8 +29,10 @@ def main() -> None:
 
     # Matches the fixed input in the Rust `load` bin: i * 0.01.
     n = BATCH_SIZE * N_SQUARES * N_INPUT_FEATURES
-    input = torch.arange(n, dtype=torch.float32).mul(0.01).reshape(
-        BATCH_SIZE, N_SQUARES, N_INPUT_FEATURES
+    input = (
+        torch.arange(n, dtype=torch.float32)
+        .mul(0.01)
+        .reshape(BATCH_SIZE, N_SQUARES, N_INPUT_FEATURES)
     )
 
     with torch.no_grad():

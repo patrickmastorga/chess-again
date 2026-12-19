@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32};
 
 use chess_again_core::{Board, GameResult, Move};
 use chess_again_dataset::Dataloader;
-use chess_again_dataset::SingleMoveRecord;
+use chess_again_dataset::{SingleMoveEvalRecord, SingleMoveRecord};
 use chess_again_gui::GuiBoard;
 
 const SOURCE_HIGHLIGHT_COLOR: Color32 = Color32::from_rgba_premultiplied(16, 75, 35, 150);
@@ -17,30 +17,64 @@ struct Args {
     /// One shard written by `parse-lichess`.
     #[arg(default_value = "data/validate/shard-000064.zst")]
     shard: PathBuf,
+    /// Whether the shard contains evaluations.
+    #[arg(long)]
+    eval: bool,
 }
 
-fn batch_fn(records: Vec<SingleMoveRecord>) -> Vec<(Board, Move, GameResult)> {
+/// One position to draw, with its evaluation when the shard stores one.
+type Example = (Board, Move, GameResult, Option<f32>);
+
+fn batch_fn(records: Vec<SingleMoveRecord>) -> Vec<Example> {
     records
         .into_iter()
         .map(|record| {
-            record
+            let (board, next_move, result) = record
                 .to_board(true)
-                .expect("training records must decode successfully")
+                .expect("training records must decode successfully");
+            (board, next_move, result, None)
         })
         .collect()
+}
+
+fn batch_fn_eval(records: Vec<SingleMoveEvalRecord>) -> Vec<Example> {
+    records
+        .into_iter()
+        .map(|record| {
+            let (board, next_move, result, eval) = record
+                .to_board(true)
+                .expect("training records must decode successfully");
+            (board, next_move, result, Some(eval))
+        })
+        .collect()
+}
+
+/// Streams the shard as the record type its `--eval` flag says it holds.
+///
+/// The records are decoded lazily: a full shard is millions of positions, so
+/// materialising them all would cost gigabytes.
+fn examples(shard: PathBuf, eval: bool) -> Result<Box<dyn Iterator<Item = Example>>> {
+    if eval {
+        Ok(Box::new(
+            Dataloader::new(shard, 1, batch_fn_eval, 1, 0)
+                .iter()?
+                .flat_map(|batch| batch.unwrap_or_default()),
+        ))
+    } else {
+        Ok(Box::new(
+            Dataloader::new(shard, 1, batch_fn, 1, 0)
+                .iter()?
+                .flat_map(|batch| batch.unwrap_or_default()),
+        ))
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let loader = Dataloader::new(args.shard.clone(), 1, batch_fn, 1, 0);
-
     // `iter` blocks while the shard is decompressed, then decodes in the
-    // background. Flatten the batches into one stream of examples.
-    let mut examples = loader
-        .iter()?
-        .flat_map(|batch| batch.unwrap_or_default())
-        .peekable();
+    // background.
+    let mut examples = examples(args.shard.clone(), args.eval)?.peekable();
 
     let mut current = examples
         .next()
@@ -66,6 +100,11 @@ fn main() -> Result<()> {
                 ));
                 ui.separator();
                 ui.label(format!("Move: {}", current.1));
+                if let Some(eval) = current.3 {
+                    ui.separator();
+                    // Pawns for readability, matching lichess's own annotation.
+                    ui.label(format!("Eval: {:+0.2}", eval / 100.0));
+                }
             });
 
             board.set_pieces(&current.0.pieces());

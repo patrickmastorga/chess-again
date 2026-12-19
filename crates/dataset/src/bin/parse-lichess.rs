@@ -20,10 +20,18 @@ struct Args {
     records_per_shard: u64,
     #[arg(long, default_value_t = 2000)]
     min_elo: u32,
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 600)]
     min_initial_time_seconds: u32,
     #[arg(long, default_value_t = 3)]
     compression_level: i32,
+    /// Store each position together with its lichess stockfish evaluation,
+    /// skipping games that were not analysed in full.
+    #[arg(long)]
+    eval: bool,
+    /// Skip this many plies at the start of every game. Opening positions repeat
+    /// heavily between games, so dropping them buys more variety per record.
+    #[arg(long, default_value_t = 0)]
+    min_ply: usize,
     /// Number of worker threads to use. Defaults to available CPU parallelism, minimum 1.
     #[arg(long)]
     workers: Option<usize>,
@@ -47,6 +55,8 @@ fn main() -> Result<()> {
         min_initial_time_seconds: args.min_initial_time_seconds,
         compression_level: args.compression_level,
         workers,
+        eval: args.eval,
+        min_ply: args.min_ply,
     };
     run(config)
 }

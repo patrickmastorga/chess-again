@@ -25,7 +25,7 @@ dist/
 
 # --- Project data / artifacts ---
 /data
-/artifacts
+/checkpoints
 
 # --- Env / secrets ---
 .env

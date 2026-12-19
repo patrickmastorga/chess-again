@@ -52,17 +52,37 @@ def random_batch(
     """
     input = torch.randn(batch_size, 64, N_INPUT_FEATURES, device=DEVICE)
 
-    # ~10% of moves legal, with the sampled target forced legal so no row is
-    # entirely masked out (an all -inf row softmaxes to nan).
-    policy_targets = torch.randint(0, N_POLICY_CLASSES, (batch_size,), device=DEVICE)
-    policy_illegal_mask = torch.rand(batch_size, N_POLICY_CLASSES, device=DEVICE) > 0.9
-    policy_illegal_mask.scatter_(1, policy_targets.unsqueeze(1), False)
+    # ~10% of moves legal. The policy target is one-hot on a legal move, so no
+    # row is entirely masked out (an all -inf row softmaxes to nan).
+    legal = torch.rand(batch_size, N_POLICY_CLASSES, device=DEVICE) > 0.9
+    policy_illegal_mask = ~legal
+    policy_targets = legal.to(torch.float32)
+    # Normalise each row so the target is a distribution, not a set of flags.
+    policy_targets /= policy_targets.sum(dim=1, keepdim=True)
 
-    wdl_targets = torch.randint(0, 3, (batch_size,), device=DEVICE)
+    wdl_targets = F.softmax(
+        torch.randn(batch_size, 3, device=DEVICE), dim=1
+    )
 
     if DEVICE == "mps":
         sync()
     return input, policy_illegal_mask, policy_targets, wdl_targets
+
+
+def soft_target_cross_entropy(
+    logits: torch.Tensor, targets: torch.Tensor
+) -> torch.Tensor:
+    """Cross entropy against a distribution rather than a class index.
+
+    `F.cross_entropy` requires integer targets; this is its soft-target form.
+
+    Masked logits are `-inf`, so `targets * log_probs` would be `0 * -inf = nan`
+    on every illegal move. Those terms contribute nothing to a cross entropy,
+    so they are excluded by zeroing the log-probability where the target is zero.
+    """
+    log_probs = F.log_softmax(logits, dim=1)
+    log_probs = torch.where(targets > 0, log_probs, torch.zeros_like(log_probs))
+    return -(targets * log_probs).sum(dim=1).mean()
 
 
 def stats(times: list[float]) -> tuple[float, float, float]:
@@ -100,8 +120,8 @@ def bench_train() -> None:
             policy_logits = output.policy_logits.masked_fill(
                 policy_illegal_mask, float("-inf")
             )
-            policy_loss = F.cross_entropy(policy_logits, policy_targets)
-            wdl_loss = F.cross_entropy(output.wdl_logits, wdl_targets)
+            policy_loss = soft_target_cross_entropy(policy_logits, policy_targets)
+            wdl_loss = soft_target_cross_entropy(output.wdl_logits, wdl_targets)
             loss = policy_loss + WDL_LOSS_WEIGHT * wdl_loss
 
         optimizer.zero_grad(set_to_none=True)

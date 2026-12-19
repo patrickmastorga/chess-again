@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::board::Move;
-use crate::engine::{Engine, EngineError, Score, SearchResult};
+use crate::engine::{Engine, EngineError, Eval, SearchResult};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -21,7 +21,7 @@ pub enum UciEvent {
 pub struct Info {
     pub multipv: Option<u32>,
     pub depth: Option<u32>,
-    pub score: Option<Score>,
+    pub score: Option<Eval>,
     pub nodes: Option<u64>,
     pub pv: Vec<Move>,
 }
@@ -300,9 +300,9 @@ fn parse_info(line: &str) -> Info {
             "multipv" => info.multipv = w.get(i + 1).and_then(|t| t.parse().ok()),
             "nodes" => info.nodes = w.get(i + 1).and_then(|t| t.parse().ok()),
             "score" => match w.get(i + 1).copied() {
-                Some("cp") => info.score = w.get(i + 2).and_then(|t| t.parse().ok()).map(Score::Cp),
+                Some("cp") => info.score = w.get(i + 2).and_then(|t| t.parse().ok()).map(Eval::Cp),
                 Some("mate") => {
-                    info.score = w.get(i + 2).and_then(|t| t.parse().ok()).map(Score::Mate)
+                    info.score = w.get(i + 2).and_then(|t| t.parse().ok()).map(Eval::Mate)
                 }
                 _ => {}
             },

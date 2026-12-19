@@ -11,7 +11,7 @@ pub use self::board::{
     Board, BoardError, CastlingRights, Color, Move, Piece, PieceType, Square, SquareError,
     UciMoveError,
 };
-pub use self::engine::{Engine, EngineError, Score, SearchResult};
+pub use self::engine::{Engine, EngineError, Eval, SearchResult};
 pub use self::fen::{FenError, STARTING_FEN};
 pub use self::game::{Game, GameResult, SanError};
 pub use self::movegen::IllegalMove;

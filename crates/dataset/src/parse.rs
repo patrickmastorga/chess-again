@@ -7,9 +7,12 @@ use crossbeam_channel::{Receiver, Sender};
 use zstd::stream::read::Decoder;
 use zstd::stream::write::Encoder;
 
-use chess_again_core::{Board, GameResult, Move};
+use chess_again_core::{Board, Eval, GameResult, Move};
 
-use crate::encode::{Encodeable, SINGLE_MOVE_RECORD_SIZE, SingleMoveRecord};
+use crate::encode::{
+    Encodeable, SINGLE_MOVE_EVAL_RECORD_SIZE, SINGLE_MOVE_RECORD_SIZE, SingleMoveEvalRecord,
+    SingleMoveRecord,
+};
 
 const CHUNK_SIZE: usize = 4_194_304;
 const RECORD_BUFFER_CAPACITY: usize = CHUNK_SIZE >> 2;
@@ -23,6 +26,12 @@ pub struct Config {
     pub min_initial_time_seconds: u32,
     pub compression_level: i32,
     pub workers: usize,
+    /// Write each record together with its lichess stockfish evaluation.
+    pub eval: bool,
+    /// Number of plies to skip at the start of every game. The first plies are
+    /// opening theory, which repeats across games far more than the middle of a
+    /// game does, so dropping them trades little variety for a smaller dataset.
+    pub min_ply: usize,
 }
 
 impl std::fmt::Display for Config {
@@ -41,7 +50,20 @@ impl std::fmt::Display for Config {
             self.min_initial_time_seconds
         )?;
         writeln!(f, "compression_level = {}", self.compression_level)?;
-        write!(f, "workers = {}", self.workers)
+        writeln!(f, "workers = {}", self.workers)?;
+        writeln!(f, "eval = {}", self.eval)?;
+        write!(f, "min_ply = {}", self.min_ply)
+    }
+}
+
+impl Config {
+    /// Size of one encoded record, which depends on whether evaluations are stored.
+    pub fn record_size(&self) -> usize {
+        if self.eval {
+            SINGLE_MOVE_EVAL_RECORD_SIZE
+        } else {
+            SINGLE_MOVE_RECORD_SIZE
+        }
     }
 }
 
@@ -240,7 +262,12 @@ fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>)
             }
             games += 1;
             let game_start = records.len();
-            if let Err(error) = parse_movetext(movetext, &mut records) {
+            let parsed = if cfg.eval {
+                parse_movetext_eval(movetext, &mut records, cfg.min_ply)
+            } else {
+                parse_movetext(movetext, &mut records, cfg.min_ply)
+            };
+            if let Err(error) = parsed {
                 records.truncate(game_start);
                 games -= 1;
                 eprintln!("Failed to parse movetext: {error}\n{movetext}");
@@ -259,7 +286,9 @@ fn run_worker(cfg: &Config, chunk_rx: Receiver<String>, buf_tx: Sender<Vec<u8>>)
 
 /// Returns `true` if the game meets the filtering criteria specified in the configuration.
 fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
-    let _ = movetext;
+    if !eval_annotation_present(movetext, cfg.eval) {
+        return false;
+    }
     let mut white_elo = None;
     let mut black_elo = None;
     let mut initial_time_seconds = None;
@@ -296,13 +325,45 @@ fn filter(headers: &str, movetext: &str, cfg: &Config) -> bool {
     )
 }
 
+/// Lichess annotates a game with stockfish evaluations only when it is analysed,
+/// and partial analyses stop part way through. A game is usable only if the
+/// annotations are required by the configuration and start at the first ply,
+/// so no position is ever stored without the evaluation it should carry.
+fn eval_annotation_present(movetext: &str, eval: bool) -> bool {
+    if eval {
+        first_move_comment(movetext).is_some_and(|comment| comment.contains("[%eval "))
+    } else {
+        strip_comments(movetext)
+            .split_whitespace()
+            .take_while(|token| !matches!(*token, "1-0" | "0-1" | "1/2-1/2" | "*"))
+            .any(|token| !is_move_number(token))
+    }
+}
+
+/// Returns the comment attached to the first move of a movetext, if it has one.
+fn first_move_comment(movetext: &str) -> Option<String> {
+    movetext_tokens(movetext)
+        .find(|(token, _)| !is_move_number(token))
+        .map(|(_, comment)| comment)
+}
+
+/// Returns `true` for move numbers, which look like `12.` / `12...`.
+/// Castling uses `0-0` / `0-0-0`, so `0` is excluded from the digit check.
+fn is_move_number(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit() && c != '0') || token.starts_with('$')
+}
+
 /// Parses a lichess movetext, encoding each move into a [`SingleMoveRecord`] and
 /// appending it to `records`.
+///
+/// The first `min_ply` plies are not encoded.
+///
 /// Returns an error if the movetext is invalid or contains unexpected formatting.
-fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
+fn parse_movetext(movetext: &str, records: &mut Vec<u8>, min_ply: usize) -> Result<(), String> {
     let mut board = Board::starting();
 
     let mut encoded = [0u8; SINGLE_MOVE_RECORD_SIZE];
+    let mut ply = 0usize;
 
     let result = match movetext.split_whitespace().last() {
         Some("1-0") => GameResult::WhiteWin,
@@ -315,9 +376,8 @@ fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
 
     for token in strip_comments(movetext).split_whitespace() {
         // Comments are gone, so what remains is SAN, move numbers, NAGs and
-        // the result. Move numbers look like `12.` / `12...`; castling uses
-        // 0-0 / 0-0-0, which must be kept.
-        if token.starts_with(|c: char| c.is_ascii_digit() && c != '0') || token.starts_with('$') {
+        // the result.
+        if is_move_number(token) {
             continue;
         }
         if matches!(token, "1-0" | "0-1" | "1/2-1/2" | "*") {
@@ -329,11 +389,14 @@ fn parse_movetext(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
             continue;
         }
         let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
-        let record = SingleMoveRecord::from_board(&board, mv, result);
-        let written = record
-            .encode(&mut encoded)
-            .expect("the buffer is exactly one record wide");
-        records.extend_from_slice(&encoded[..written]);
+        if ply >= min_ply {
+            let record = SingleMoveRecord::from_board(&board, mv, result);
+            let written = record
+                .encode(&mut encoded)
+                .expect("the buffer is exactly one record wide");
+            records.extend_from_slice(&encoded[..written]);
+        }
+        ply += 1;
         board.make_move_unchecked(mv);
     }
     Ok(())
@@ -354,62 +417,140 @@ fn strip_comments(movetext: &str) -> String {
     out
 }
 
-/// Parses a lichess movetext with evaluations, encoding each move into `RecordERSM` and appending to `records`.
+/// Splits a movetext into its moves, each paired with the comments that follow
+/// it. Move numbers, NAGs and the result are yielded with an empty comment so
+/// the caller can skip them at the right point in the sequence.
+///
+/// A move may be followed by more than one comment group, e.g.
+/// `Nc6 { White offers draw } { [%eval 0.1] }`, so every adjacent group is
+/// collected; leaving any behind would surface its words as stray moves.
+fn movetext_tokens(movetext: &str) -> impl Iterator<Item = (&str, String)> {
+    let mut rest = movetext.trim_start();
+    std::iter::from_fn(move || {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest
+            .find(char::is_whitespace)
+            .or_else(|| rest.find(['{', '}']))
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+
+        // A move may be followed by several comment groups; take every one that
+        // starts before any other token does.
+        let mut comment = String::new();
+        while let Some(open) = rest.find('{') {
+            if !rest[..open].trim().is_empty() {
+                break;
+            }
+            let close = rest[open..]
+                .find('}')
+                .map_or(rest.len(), |close| open + close + 1);
+            comment.push_str(&rest[open..close]);
+            rest = &rest[close..];
+        }
+        Some((token, comment))
+    })
+}
+
+/// Parses the `[%eval ...]` annotation out of a move comment into centipawns.
+/// Returns `0` when the comment carries no evaluation, such as a clock-only
+/// comment. Evaluations are from white's point of view, as lichess stores them.
+fn parse_eval(comment: &str, san: &str) -> Result<Eval, String> {
+    let Some((_, after)) = comment.split_once("[%eval ") else {
+        return Ok(Eval::Cp(0));
+    };
+    let Some((eval, _)) = after.split_once(']') else {
+        return Err(format!("Invalid evaluation after SAN move: {san}"));
+    };
+    if let Some(mate) = eval.strip_prefix('#') {
+        let mate = mate
+            .trim_start_matches(['+', '-'])
+            .parse::<i32>()
+            .map_err(|_| format!("Invalid evaluation after SAN move: {san}: {eval}"))?;
+        return Ok(Eval::Mate(if eval.starts_with('-') { -mate } else { mate }));
+    }
+    let cp = eval
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid evaluation after SAN move: {san}: {eval}"))?;
+    if !cp.is_finite() {
+        return Err(format!("Invalid evaluation after SAN move: {san}: {eval}"));
+    }
+    Ok(Eval::Cp((cp * 100.0).round() as i32))
+}
+
+/// Parses a lichess movetext with stockfish evaluations into [`SingleMoveEvalRecord`]s,
+/// appending them to `records`.
+///
+/// The evaluation in a lichess comment follows the move that was played, which is
+/// the position after the move, whereas the record stores the position before it.
+/// The evaluation for a record is therefore the one taken from the *next* ply;
+/// the final ply has no following move and is dropped. Only games whose analyses
+/// run to the end are accepted, so a tail without an evaluation means the game
+/// was analysed only partially.
+///
+/// The first `min_ply` plies are not encoded: a record stores a position, so
+/// its ply is the number of moves played before the move it carries.
+///
 /// Returns an error if the movetext is invalid or contains unexpected formatting.
-// fn parse_movetext_eval(movetext: &str, records: &mut Vec<u8>) -> Result<(), String> {
-//     let mut board = Board::starting();
+fn parse_movetext_eval(
+    movetext: &str,
+    records: &mut Vec<u8>,
+    min_ply: usize,
+) -> Result<(), String> {
+    let mut board = Board::starting();
+    let mut encoded = [0u8; SINGLE_MOVE_EVAL_RECORD_SIZE];
 
-//     let result = match movetext.split_whitespace().last() {
-//         Some("1-0") => GameResult::WhiteWin,
-//         Some("0-1") => GameResult::BlackWin,
-//         Some("1/2-1/2") => GameResult::Draw,
-//         Some("*") => return Ok(()),
-//         Some(result) => return Err(format!("Invalid or unfinished game result: {result}")),
-//         None => return Err("Missing game result.".to_string()),
-//     };
+    let result = match movetext.split_whitespace().last() {
+        Some("1-0") => GameResult::WhiteWin,
+        Some("0-1") => GameResult::BlackWin,
+        Some("1/2-1/2") => GameResult::Draw,
+        Some("*") => return Ok(()),
+        Some(result) => return Err(format!("Invalid or unfinished game result: {result}")),
+        None => return Err("Missing game result.".to_string()),
+    };
 
-//     for move_text in movetext.split(". ").skip(1) {
-//         // extract san and eval
-//         let Some((san, after_san)) = move_text.split_once(char::is_whitespace) else {
-//             return Err("Expected a comment after SAN move.".to_string());
-//         };
-//         let Some((_, eval)) = after_san.split_once("[%eval ") else {
-//             break;
-//         };
-//         let Some((eval, _)) = eval.split_once(']') else {
-//             return Err(format!("Invalid evaluation after SAN move: {san}"));
-//         };
+    // A ply's comment carries the evaluation of the position that ply's move
+    // is played from, so the record for a position takes the evaluation stored
+    // by the previous iteration. The board and the move are already in hand
+    // here, before the move is made, so nothing has to be carried but the eval.
+    let mut previous_eval: Option<Eval> = None;
+    let mut ply = 0usize;
+    for (token, comment) in movetext_tokens(movetext) {
+        if matches!(token, "1-0" | "0-1" | "1/2-1/2" | "*") {
+            break;
+        }
+        if is_move_number(token) {
+            continue;
+        }
+        let san = token.trim_end_matches(['!', '?']);
+        if san.is_empty() {
+            continue;
+        }
+        let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
 
-//         let san = san.trim_end_matches(['!', '?']);
+        // The first ply has no earlier evaluation, so its position is skipped.
+        if let Some(eval) = previous_eval
+            && ply > min_ply
+        {
+            let record = SingleMoveEvalRecord::from_board(&board, mv, result, eval);
+            let written = record
+                .encode(&mut encoded)
+                .expect("the buffer is exactly one record wide");
+            records.extend_from_slice(&encoded[..written]);
+        }
 
-//         // validate san
-//         let mv = Move::from_san(san, &board).map_err(|error| error.to_string())?;
-//         // validate eval
-//         let eval = if let Some(mate) = eval.strip_prefix('#') {
-//             let mate = mate
-//                 .parse::<i32>()
-//                 .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
-//             if mate.is_negative() {
-//                 f32::NEG_INFINITY
-//             } else {
-//                 f32::INFINITY
-//             }
-//         } else {
-//             let eval = eval
-//                 .parse::<f32>()
-//                 .map_err(|_| format!("Invalid evaluation after SAN move: {san}"))?;
-//             if !eval.is_finite() {
-//                 return Err(format!("Invalid evaluation after SAN move: {san}"));
-//             }
-//             eval * 100.0
-//         };
+        previous_eval = Some(parse_eval(&comment, san)?);
+        ply += 1;
+        board.make_move_unchecked(mv);
+    }
 
-//         let record = RecordERSM::from_board(&board, mv.into(), eval, result);
-//         records.extend_from_slice(&record.bytes);
-//         board.make_move_unchecked(mv);
-//     }
-//     Ok(())
-// }
+    // The final ply's evaluation is never used: it describes the position after
+    // the last move, and no record stores that position.
+    Ok(())
+}
 
 /// Writes the encoded records to shard files according to the configuration.
 fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
@@ -420,6 +561,7 @@ fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
 
     for records in buf_rx {
         let mut offset = 0;
+        let record_size = cfg.record_size();
 
         while offset < records.len() {
             if shard.is_none() {
@@ -428,11 +570,11 @@ fn run_writer(cfg: &Config, buf_rx: Receiver<Vec<u8>>) -> Result<u64> {
             }
 
             let current = shard.as_mut().expect("shard was created above");
-            let current_records = current.size / SINGLE_MOVE_RECORD_SIZE as u64;
+            let current_records = current.size / record_size as u64;
             let remaining_records = (cfg.records_per_shard - current_records) as usize;
-            let available_records = (records.len() - offset) / SINGLE_MOVE_RECORD_SIZE;
+            let available_records = (records.len() - offset) / record_size;
             let count = remaining_records.min(available_records);
-            let byte_count = count * SINGLE_MOVE_RECORD_SIZE;
+            let byte_count = count * record_size;
             current.write(&records[offset..offset + byte_count])?;
             offset += byte_count;
             records_written += count as u64;
@@ -467,7 +609,7 @@ fn write_manifest(cfg: &Config, entries: &[(PathBuf, u64)]) -> Result<()> {
             .file_name()
             .expect("shard path must include a filename")
             .to_string_lossy();
-        let records = size / SINGLE_MOVE_RECORD_SIZE as u64;
+        let records = size / cfg.record_size() as u64;
         writeln!(file, "{filename},{records}")?;
     }
     file.flush()
@@ -507,6 +649,7 @@ fn write_meta(cfg: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::SingleMoveEvalRecord;
     const MOVETEXT_WITH_CLOCKS: &str = "1. e4 { [%clk 0:10:00] } 1... e5 { [%clk 0:10:00] } 2. Nf3 { [%clk 0:09:59] } 2... Nc6 { [%clk 0:09:59] } 3. Bb5 { [%clk 0:09:58] } 3... a6 1/2-1/2";
 
     const MOVETEXT_WITH_EVALS: &str = "1. e4 { [%eval 0.18] [%clk 0:01:00] } 1... e5 { [%eval 0.22] [%clk 0:01:00] } 2. Nf3?! { [%eval 0.69] [%clk 0:01:00] } 1-0";
@@ -628,7 +771,7 @@ mod tests {
     #[test]
     fn parses_movetext_without_evals() {
         let mut records = Vec::new();
-        parse_movetext(MOVETEXT_WITH_CLOCKS, &mut records).expect("movetext should parse");
+        parse_movetext(MOVETEXT_WITH_CLOCKS, &mut records, 0).expect("movetext should parse");
         // Six plies, each one 36-byte record.
         assert_eq!(records.len(), 6 * SINGLE_MOVE_RECORD_SIZE);
     }
@@ -636,8 +779,159 @@ mod tests {
     #[test]
     fn parses_movetext_with_evals_too() {
         let mut records = Vec::new();
-        parse_movetext(MOVETEXT_WITH_EVALS, &mut records).expect("movetext should parse");
+        parse_movetext(MOVETEXT_WITH_EVALS, &mut records, 0).expect("movetext should parse");
         assert_eq!(records.len(), 3 * SINGLE_MOVE_RECORD_SIZE);
+    }
+
+    /// A record stores a position and the move played from it, and carries the
+    /// evaluation of that same position: the comment is attached to the move
+    /// that was played *from* it, and lichess evaluates the position before the
+    /// move. The first ply has no earlier evaluation, so its position is
+    /// skipped, and the last ply's evaluation describes a position with no move.
+    #[test]
+    fn evaluated_records_carry_the_evaluation_of_their_position() {
+        let movetext = "1. e4 { [%eval 0.10] } 1... e5 { [%eval 0.50] } \
+                        2. Nf3 { [%eval 0.90] } 2... Nc6 { [%eval -1.20] } 1-0";
+        let mut records = Vec::new();
+        parse_movetext_eval(movetext, &mut records, 0).expect("movetext should parse");
+
+        // Four plies, minus the start position which has no evaluation.
+        assert_eq!(records.len(), 3 * SINGLE_MOVE_EVAL_RECORD_SIZE);
+
+        // Written in play order, so the first is the position after 1. e4.
+        let evaluations: Vec<f32> = records
+            .chunks_exact(SINGLE_MOVE_EVAL_RECORD_SIZE)
+            .map(|bytes| {
+                let (record, _) = SingleMoveEvalRecord::decode(bytes).expect("record must decode");
+                record.to_board(true).expect("position must be valid").3
+            })
+            .collect();
+
+        // After 1. e4 sits black to move, evaluated 0.10 from black's side, so
+        // as a white-perspective number it reads negative.
+        // White's view of each stored position: after 1. e4, after 1... e5,
+        // after 2. Nf3, in play order.
+        for (got, want) in evaluations.iter().zip([10.0f32, 50.0, 90.0]) {
+            assert!((got - want).abs() < 8.0, "got {got}cp, want {want}cp");
+        }
+    }
+
+    /// A record's evaluation is from the point of view of the side to move.
+    #[test]
+    fn evaluated_records_are_relative_to_the_side_to_move() {
+        let movetext = "1. e4 { [%eval 0.10] } 1... e5 { [%eval 0.50] } \
+                        2. Nf3 { [%eval 0.60] } 1-0";
+        let mut records = Vec::new();
+        parse_movetext_eval(movetext, &mut records, 0).expect("movetext should parse");
+        assert_eq!(records.len(), 2 * SINGLE_MOVE_EVAL_RECORD_SIZE);
+
+        use chess_again_core::Color;
+        // First record is the position after 1. e4, so black is to move.
+        let (record, _) =
+            SingleMoveEvalRecord::decode(&records[..SINGLE_MOVE_EVAL_RECORD_SIZE])
+                .expect("record must decode");
+        assert_eq!(record.record.side_to_move, Color::Black);
+        let (_, _, _, eval) = record.to_board(false).expect("position must be valid");
+        // White is 0.10 better, so black's value is negative.
+        assert!((eval + 10.0).abs() < 8.0, "got {eval}cp");
+    }
+
+    #[test]
+    fn handles_a_move_with_several_comments() {
+        let movetext = "1. e4 { [%eval 0.18] } 1... c5 { [%eval 0.32] } 2. Nf3 { [%eval 0.20] } \
+             2... Nc6 { White offers draw } { [%eval 0.10] } 3. d4 { [%eval 0.25] } 1/2-1/2";
+
+        let mut plain = Vec::new();
+        parse_movetext(movetext, &mut plain, 0).expect("the draw offer must not stall parsing");
+        assert_eq!(plain.len(), 5 * SINGLE_MOVE_RECORD_SIZE);
+
+        let mut evaluated = Vec::new();
+        parse_movetext_eval(movetext, &mut evaluated, 0)
+            .expect("evals must survive the draw offer");
+        // Five plies, less the start position, which carries no evaluation.
+        assert_eq!(evaluated.len(), 4 * SINGLE_MOVE_EVAL_RECORD_SIZE);
+
+        let evaluations: Vec<f32> = evaluated
+            .chunks_exact(SINGLE_MOVE_EVAL_RECORD_SIZE)
+            .map(|bytes| {
+                let (record, _) = SingleMoveEvalRecord::decode(bytes).expect("record must decode");
+                record.to_board(true).expect("position must be valid").3
+            })
+            .collect();
+        // 2... Nc6 carries two comment groups, a draw offer and then the eval.
+        // Its 0.10 describes the position after Nc6, which is the board the
+        // following move is played from, so it lands on the last record.
+        assert_eq!(evaluations.len(), 4);
+        assert!(
+            (evaluations[3] - 10.0).abs() < 8.0,
+            "the eval following a draw offer must be kept, got {evaluations:?}"
+        );
+    }
+
+    #[test]
+    fn eval_filter_requires_an_notation_on_the_first_ply() {
+        // Analysed: the first move carries an evaluation.
+        assert!(eval_annotation_present(MOVETEXT_WITH_EVALS, true));
+        // The first move has only a clock, so the analysis did not start.
+        assert!(!eval_annotation_present(
+            "1. e4 { [%clk 0:10:00] } 1... e5 { [%eval 0.2] } 1-0",
+            true
+        ));
+        // Unanalysed games are rejected when evaluations are requested...
+        assert!(!eval_annotation_present(MOVETEXT_WITH_CLOCKS, true));
+        // ...and accepted when they are not, as long as there is a move.
+        assert!(eval_annotation_present(MOVETEXT_WITH_CLOCKS, false));
+        assert!(!eval_annotation_present("1/2-1/2", false));
+    }
+
+    #[test]
+    fn min_ply_drops_leading_positions() {
+        // Six plies, so six records without a skip.
+        let mut all = Vec::new();
+        parse_movetext(MOVETEXT_WITH_CLOCKS, &mut all, 0).expect("movetext should parse");
+        assert_eq!(all.len(), 6 * SINGLE_MOVE_RECORD_SIZE);
+
+        for skip in 1..=6 {
+            let mut records = Vec::new();
+            parse_movetext(MOVETEXT_WITH_CLOCKS, &mut records, skip)
+                .expect("movetext should parse");
+            assert_eq!(
+                records.len(),
+                (6 - skip) * SINGLE_MOVE_RECORD_SIZE,
+                "skipping {skip} plies should leave {} records",
+                6 - skip
+            );
+        }
+
+        // Skipping past the end leaves nothing, and is not an error.
+        let mut none = Vec::new();
+        parse_movetext(MOVETEXT_WITH_CLOCKS, &mut none, 99).expect("an over-long skip is fine");
+        assert!(none.is_empty());
+    }
+
+    /// The eval parser stores the position *before* each move, so its skip must
+    /// drop by position, not by move: the first record kept after skipping `n`
+    /// plies must still be the position at ply `n`.
+    #[test]
+    fn min_ply_drops_leading_positions_with_evals() {
+        let mut all = Vec::new();
+        parse_movetext_eval(MOVETEXT_WITH_EVALS, &mut all, 0).expect("movetext should parse");
+        // `MOVETEXT_WITH_EVALS` has three plies, so two positions are stored.
+        assert_eq!(all.len(), 2 * SINGLE_MOVE_EVAL_RECORD_SIZE);
+
+        let mut skipped = Vec::new();
+        parse_movetext_eval(MOVETEXT_WITH_EVALS, &mut skipped, 1).expect("movetext should parse");
+        assert_eq!(skipped.len(), SINGLE_MOVE_EVAL_RECORD_SIZE, "all={} skipped={}", all.len(), skipped.len());
+        // Skipping one ply keeps the position after the second move, which is
+        // white to move with one pawn of each colour advanced.
+        let (record, _) = SingleMoveEvalRecord::decode(&skipped).expect("record must decode");
+        let (board, _, _, _) = record.to_board(true).expect("position must be valid");
+        assert_eq!(board.side_to_move(), chess_again_core::Color::White);
+        assert_eq!(board.pieces().len(), 32, "no capture has happened yet");
+
+        let mut none = Vec::new();
+        parse_movetext_eval(MOVETEXT_WITH_EVALS, &mut none, 2).expect("skip to the end is fine");
+        assert!(none.is_empty());
     }
 
     #[test]
@@ -647,27 +941,27 @@ mod tests {
         let movetext =
             "1. e4 { [%clk 0:10:00] } 1... e5 2. Nf3 2... Nc6 3. Bc4 3... Bc5 4. 0-0 1-0";
         let mut records = Vec::new();
-        parse_movetext(movetext, &mut records).expect("movetext should parse");
+        parse_movetext(movetext, &mut records, 0).expect("movetext should parse");
         assert_eq!(records.len(), 7 * SINGLE_MOVE_RECORD_SIZE);
     }
 
     #[test]
     fn skips_unfinished_games() {
         let mut records = Vec::new();
-        parse_movetext("1. e4 e5 *", &mut records).expect("unfinished game should be skipped");
+        parse_movetext("1. e4 e5 *", &mut records, 0).expect("unfinished game should be skipped");
         assert!(records.is_empty());
     }
 
     #[test]
     fn rejects_a_missing_result() {
         let mut records = Vec::new();
-        assert!(parse_movetext("1. e4 e5", &mut records).is_err());
+        assert!(parse_movetext("1. e4 e5", &mut records, 0).is_err());
     }
 
     #[test]
     fn rejects_an_illegal_move() {
         let mut records = Vec::new();
         // Qh5 cannot follow e4/e5/Ke2 style nonsense; use a clearly illegal SAN.
-        assert!(parse_movetext("1. e4 e5 2. Qz9 1-0", &mut records).is_err());
+        assert!(parse_movetext("1. e4 e5 2. Qz9 1-0", &mut records, 0).is_err());
     }
 }

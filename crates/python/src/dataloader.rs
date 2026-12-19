@@ -1,10 +1,10 @@
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyStopIteration};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 
-use chess_again_dataset::{Dataloader, DataloaderIter, LoaderError, SingleMoveRecord};
-use chess_again_network::{N_INPUT_FEATURES, N_POLICY_CLASSES, V1Batch, batch};
+use chess_again_dataset::{Dataloader, DataloaderIter, LoaderError, SingleMoveEvalRecord};
+use chess_again_network::{N_INPUT_FEATURES, N_POLICY_CLASSES, N_WDL_CLASSES, V1Batch, batch_eval};
 
 /// A batch of pretrain samples, exposing its buffers as numpy arrays.
 #[pyclass(name = "V1Batch", frozen)]
@@ -12,30 +12,36 @@ pub struct PyV1Batch {
     batch_size: usize,
     input: Py<PyArray3<f32>>,
     policy_illegal_mask: Py<PyArray2<bool>>,
-    policy_targets: Py<PyArray1<i64>>,
-    wdl_targets: Py<PyArray1<i64>>,
+    policy_targets: Py<PyArray2<f32>>,
+    wdl_targets: Py<PyArray2<f32>>,
 }
 
 impl PyV1Batch {
     /// Moves the batch's buffers into numpy arrays shaped for the model.
     fn new(py: Python<'_>, batch: V1Batch) -> PyResult<Self> {
-        let batch_size = batch.policy_targets.len();
-
         let input = batch
             .input
             .into_pyarray(py)
-            .reshape((batch_size, 64, N_INPUT_FEATURES))?
+            .reshape((batch.batch_size, 64, N_INPUT_FEATURES))?
             .into();
         let policy_illegal_mask = batch
             .policy_illegal_mask
             .into_pyarray(py)
-            .reshape((batch_size, N_POLICY_CLASSES))?
+            .reshape((batch.batch_size, N_POLICY_CLASSES))?
             .into();
-        let policy_targets = batch.policy_targets.into_pyarray(py).into();
-        let wdl_targets = batch.wdl_targets.into_pyarray(py).into();
+        let policy_targets = batch
+            .policy_targets
+            .into_pyarray(py)
+            .reshape((batch.batch_size, N_POLICY_CLASSES))?
+            .into();
+        let wdl_targets = batch
+            .wdl_targets
+            .into_pyarray(py)
+            .reshape((batch.batch_size, N_WDL_CLASSES))?
+            .into();
 
         Ok(Self {
-            batch_size,
+            batch_size: batch.batch_size,
             input,
             policy_illegal_mask,
             policy_targets,
@@ -58,15 +64,16 @@ impl PyV1Batch {
         self.policy_illegal_mask.clone_ref(py)
     }
 
-    /// `[B]`, `int64`, index into the policy vector.
+    /// `[B, 4352]`, `float32`, a distribution over the policy vector. Pretraining
+    /// data is one-hot on the move played; self-play data is a visit distribution.
     #[getter]
-    fn policy_targets(&self, py: Python<'_>) -> Py<PyArray1<i64>> {
+    fn policy_targets(&self, py: Python<'_>) -> Py<PyArray2<f32>> {
         self.policy_targets.clone_ref(py)
     }
 
-    /// `[B]`, `int64`, `0 = WhiteWin`, `1 = Draw`, `2 = BlackWin`.
+    /// `[B, 3]`, `float32`, a distribution over `WhiteWin, Draw, BlackWin`.
     #[getter]
-    fn wdl_targets(&self, py: Python<'_>) -> Py<PyArray1<i64>> {
+    fn wdl_targets(&self, py: Python<'_>) -> Py<PyArray2<f32>> {
         self.wdl_targets.clone_ref(py)
     }
 
@@ -83,8 +90,9 @@ impl PyV1Batch {
 
     fn __repr__(&self) -> String {
         format!(
-            "V1Batch(batch_size={}, input=[{}, 64, 20], policy_illegal_mask=[{}, 4352])",
-            self.batch_size, self.batch_size, self.batch_size
+            "V1Batch(batch_size={}, input=[{}, 64, 20], policy_illegal_mask=[{}, 4352], \
+             policy_targets=[{}, 4352], wdl_targets=[{}, 3])",
+            self.batch_size, self.batch_size, self.batch_size, self.batch_size, self.batch_size
         )
     }
 }
@@ -120,7 +128,7 @@ impl V1DataloaderIter {
 /// Source of batches for pretraining, one shard at a time.
 #[pyclass(frozen)]
 pub struct V1Dataloader {
-    dataloader: Dataloader<SingleMoveRecord, V1Batch, fn(Vec<SingleMoveRecord>) -> V1Batch>,
+    dataloader: Dataloader<SingleMoveEvalRecord, V1Batch, fn(Vec<SingleMoveEvalRecord>) -> V1Batch>,
 }
 
 #[pymethods]
@@ -151,6 +159,6 @@ pub fn v1_pretrain_dataloader(
     seed: u64,
 ) -> V1Dataloader {
     V1Dataloader {
-        dataloader: Dataloader::new(shard, batch_size, batch, num_workers, seed),
+        dataloader: Dataloader::new(shard, batch_size, batch_eval, num_workers, seed),
     }
 }

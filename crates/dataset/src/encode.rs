@@ -1,8 +1,9 @@
 use chess_again_core::{
-    Board, BoardError, CastlingRights, Color, GameResult, Move, Piece, PieceType, Square,
+    Board, BoardError, CastlingRights, Color, Eval, GameResult, Move, Piece, PieceType, Square,
 };
 
 pub const SINGLE_MOVE_RECORD_SIZE: usize = 36;
+pub const SINGLE_MOVE_EVAL_RECORD_SIZE: usize = 37;
 
 /// Number of from/to move codes: one per `source * 64 + dest` pair.
 pub const N_REGULAR_MOVE_CODES: usize = 64 * 64;
@@ -161,15 +162,12 @@ impl EncodeableFixedSize for SingleMoveRecord {
 /// 2 bytes next move, storing its move code (13 bits used)
 /// Total: 36 bytes.
 impl Encodeable for SingleMoveRecord {
-    const MAX_SIZE: usize = SINGLE_MOVE_RECORD_SIZE;
+    const MAX_SIZE: usize = Self::SIZE;
 
     fn encode(&self, bytes: &mut [u8]) -> Option<usize> {
         if bytes.len() < Self::SIZE {
             return None;
         }
-        // The piece and en-passant fields are packed by OR-ing into the
-        // buffer, so it must start zeroed. Callers may reuse a scratch buffer
-        // across records, and leaving stale bits behind would corrupt this one.
         bytes[..Self::SIZE].fill(0);
         for &(square, piece) in &self.pieces {
             let index = square.index();
@@ -252,6 +250,87 @@ impl Encodeable for SingleMoveRecord {
     }
 }
 
+pub struct SingleMoveEvalRecord {
+    pub record: SingleMoveRecord,
+    pub eval: u8,
+}
+
+impl SingleMoveEvalRecord {
+    pub fn from_board(board: &Board, next_move: Move, result: GameResult, eval: Eval) -> Self {
+        Self {
+            record: SingleMoveRecord::from_board(board, next_move, result),
+            eval: match board.side_to_move() {
+                Color::White => match eval {
+                    Eval::Cp(cp) => encode_eval(cp),
+                    Eval::Mate(n) => {
+                        if n < 0 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                },
+                Color::Black => match eval {
+                    Eval::Cp(cp) => encode_eval(-cp),
+                    Eval::Mate(n) => {
+                        if n > 0 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                },
+            },
+        }
+    }
+
+    pub fn to_board(
+        &self,
+        unnormalize: bool,
+    ) -> Result<(Board, Move, GameResult, f32), BoardError> {
+        let (board, next_move, result) = self.record.to_board(unnormalize)?;
+        let eval = if unnormalize && self.record.side_to_move == Color::Black {
+            -decode_eval(self.eval)
+        } else {
+            decode_eval(self.eval)
+        };
+        Ok((board, next_move, result, eval))
+    }
+}
+
+impl EncodeableFixedSize for SingleMoveEvalRecord {
+    const SIZE: usize = SINGLE_MOVE_EVAL_RECORD_SIZE;
+}
+
+/// Training data record format, without the evaluation:
+/// 32 bytes position data + en passant: 1-6 white pieces, 7-12 black pieces, 13 en passant square
+/// 1 byte (1b side to move + 7b fifty_move_clock)
+/// 1 byte (4b castling rights + 2b repetition flags + 2b result)
+/// 2 bytes next move, storing its move code (13 bits used)
+/// 1 byte evaluation (encoded as u8)
+/// Total: 37 bytes.
+impl Encodeable for SingleMoveEvalRecord {
+    const MAX_SIZE: usize = Self::SIZE;
+
+    fn encode(&self, buffer: &mut [u8]) -> Option<usize> {
+        if buffer.len() < Self::SIZE {
+            return None;
+        }
+        self.record.encode(buffer)?;
+        buffer[Self::SIZE - 1] = self.eval;
+        Some(Self::SIZE)
+    }
+
+    fn decode(buffer: &[u8]) -> Result<(Self, usize), DecodeError> {
+        if buffer.len() < Self::SIZE {
+            return Err(DecodeError::UnexpectedEndOfBytes);
+        }
+        let record = SingleMoveRecord::decode(&buffer[..Self::SIZE - 1])?.0;
+        let eval = buffer[Self::SIZE - 1];
+        Ok((Self { record, eval }, Self::SIZE))
+    }
+}
+
 /// Returns the numeric value assigned to a piece
 const fn piece_value(piece: Piece) -> u8 {
     piece.color as u8 * 6u8 + piece.piece_type as u8 + 1
@@ -330,6 +409,16 @@ pub fn decode_move(index: usize) -> Result<Move, DecodeError> {
     let source = Square::new_unchecked(6, (promotion / 4 / 8) as u8);
     let dest = Square::new_unchecked(7, (promotion / 4 % 8) as u8);
     Ok(Move::new(source, dest, Some(piece)))
+}
+
+/// Converts a centipawn evaluation to a win probability in the range 0..255.
+fn encode_eval(cp: i32) -> u8 {
+    (1.0 / (1.0 + (-0.00368208 * (cp as f64)).exp()) * 255.0).round() as u8
+}
+
+/// Converts a win probability in the range 0..255 back to a centipawn evaluation.
+fn decode_eval(value: u8) -> f32 {
+    -(1.0 / (value as f32 / 255.0).clamp(1e-6, 1.0 - 1e-6) - 1.0).ln() / 0.00368208
 }
 
 #[cfg(test)]

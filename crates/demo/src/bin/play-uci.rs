@@ -6,7 +6,7 @@ use clap::Parser;
 use eframe::egui;
 use egui::Color32;
 
-use chess_again_core::{Color, Engine, Game, GameResult, Score, UciEngine};
+use chess_again_core::{Color, Engine, Eval, Game, GameResult, UciEngine};
 use chess_again_gui::InteractiveGuiBoard;
 
 const ENGINE_MOVETIME_MS: u64 = 1_000;
@@ -165,7 +165,7 @@ fn is_engine_turn(board: &InteractiveGuiBoard) -> bool {
 }
 
 /// Renders a score from White's point of view, e.g. "+0.32" or "mate in 3".
-fn format_eval(score: Score, engine_color: Color) -> String {
+fn format_eval(score: Eval, engine_color: Color) -> String {
     // Scores are from the engine's point of view.
     let white_pov = |value: i64| {
         if engine_color == Color::Black {
@@ -175,8 +175,8 @@ fn format_eval(score: Score, engine_color: Color) -> String {
         }
     };
     match score {
-        Score::Cp(cp) => format!("{:+.2}", white_pov(cp) as f64 / 100.0),
-        Score::Mate(n) => match white_pov(n) {
+        Eval::Cp(cp) => format!("{:+.2}", white_pov(cp) as f64 / 100.0),
+        Eval::Mate(n) => match white_pov(n) {
             n if n > 0 => format!("mate in {n} for White"),
             n if n < 0 => format!("mate in {} for Black", -n),
             _ => "mate".to_owned(),

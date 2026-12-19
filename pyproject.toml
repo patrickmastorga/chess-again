@@ -20,6 +20,7 @@ dependencies = [
 [project.scripts]
 bench = "chess_again.bench:main"
 export-weights-test = "chess_again.export_weights_test:main"
+pretrain = "chess_again.v1_5m_pretrain:main"
 
 [tool.maturin]
 # The compiled extension is installed into the python package
@@ -32,3 +33,6 @@ features = ["pyo3/extension-module"]
 # Build this project (the maturin extension) rather than treating it as a
 # non-package project. Without this, `uv run` would not install the Rust half.
 package = true
+# `uv run` builds the extension with maturin's debug profile unless told
+# otherwise; decode and batch building are hot enough that it matters.
+config-settings-package = { chess-again = { build-args = "--profile=release" } }

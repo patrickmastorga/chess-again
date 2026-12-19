@@ -1,5 +1,5 @@
 //! Live check against Stockfish. Ignored by default: it needs the binary.
-use chess_again_core::{Engine, Score, UciEngine};
+use chess_again_core::{Engine, Eval, UciEngine};
 
 #[test]
 #[ignore = "requires stockfish on PATH"]
@@ -74,5 +74,5 @@ fn mate_scores_are_reported_as_mate() {
     }
     let score = result.expect("a result").eval.expect("a score");
     println!("score {score:?}");
-    assert!(matches!(score, Score::Cp(_) | Score::Mate(_)));
+    assert!(matches!(score, Eval::Cp(_) | Eval::Mate(_)));
 }

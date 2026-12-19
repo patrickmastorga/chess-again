@@ -2,9 +2,9 @@ use crate::board::Move;
 use crate::fen::FenError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Score {
-    Cp(i64),   // centipawns, from the engine's point of view
-    Mate(i64), // mate in N; negative means the engine is getting mated
+pub enum Eval {
+    Cp(i32),   // centipawns, from the engine's point of view
+    Mate(i32), // mate in N; negative means the engine is getting mated
 }
 
 /// What an engine returns for one completed search.
@@ -13,7 +13,7 @@ pub struct SearchResult {
     /// The best move found by the engine.
     pub best_move: Move,
     /// The evaluation of the position after the best move.
-    pub eval: Option<Score>,
+    pub eval: Option<Eval>,
 }
 
 #[derive(Debug)]

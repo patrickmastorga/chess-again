@@ -20,11 +20,15 @@ class V1Batch:
 
     @property
     def policy_targets(self) -> np.ndarray:
-        """Shape `[B]`, `int64`, index into the policy vector."""
+        """Shape `[B, 4352]`, `float32`, a distribution over the policy vector.
+
+        Pretraining data is one-hot on the move played; self-play data is a
+        full visit distribution.
+        """
 
     @property
     def wdl_targets(self) -> np.ndarray:
-        """Shape `[B]`, `int64`: `0` WhiteWin, `1` Draw, `2` BlackWin."""
+        """Shape `[B, 3]`, `float32`: white win, draw, black win."""
 
     @property
     def batch_size(self) -> int:

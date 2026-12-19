@@ -584,6 +584,31 @@ impl Board {
         self.piece_at_index(square.index())
     }
 
+    /// Total material on the board for both sides, counting a pawn as one and
+    /// knights and bishops as three, rooks as five and queens as nine.
+    ///
+    /// This is the quantity Stockfish's win-draw-loss model is parameterised by.
+    /// It is computed from the per-piece bitboards with a population count each,
+    /// which is a single instruction per piece type, and the bitboards already
+    /// hold both colors together, so there is no need to split by color.
+    ///
+    /// Kings are not counted, as they are always present and carry no weight.
+    pub fn material(&self) -> u32 {
+        // (piece type, its value), skipping the king, which is always present
+        // and carries no weight.
+        const VALUES: [(PieceType, u32); 5] = [
+            (PieceType::Pawn, 1),
+            (PieceType::Knight, 3),
+            (PieceType::Bishop, 3),
+            (PieceType::Rook, 5),
+            (PieceType::Queen, 9),
+        ];
+        VALUES
+            .iter()
+            .map(|&(piece_type, value)| self.pieces[piece_type as usize].count() as u32 * value)
+            .sum()
+    }
+
     /// All pieces on the board with their squares, in no particular order.
     pub fn pieces(&self) -> Vec<(Square, Piece)> {
         let mut pieces = Vec::with_capacity(32);
@@ -1165,6 +1190,47 @@ mod tests {
         assert_eq!(e4.algebraic(), "e4");
         assert!(Square::new(8, 0).is_err());
         assert!(Square::from_algebraic("i9").is_err());
+    }
+
+    /// The start has 8 pawns, 4 minor pieces, 4 rooks and 2 queens a side.
+    #[test]
+    fn material_counts_the_starting_position() {
+        // Per side: 8 pawns + (2N + 2B)*3 + 2R*5 + 1Q*9 = 8 + 12 + 10 + 9 = 39,
+        // so 78 for both colors. This is exactly the upper end of the range
+        // Stockfish's win-draw-loss model is fitted over, which is a good sign
+        // the weights here are the ones it uses.
+        assert_eq!(Board::starting().material(), 78);
+    }
+
+    /// Material must follow the pieces, not a cached counter: it is read
+    /// straight from the bitboards, so it should agree with the piece list
+    /// after moves that capture and promote.
+    #[test]
+    fn material_follows_actual_pieces() {
+        let mut board = Board::starting();
+        let moves = ["e4", "d5", "exd5", "Qxd5", "Nc3", "Qxd2", "Bxd2"];
+        for san in moves {
+            let mv = Move::from_san(san, &board).expect("test moves are legal");
+            board.make_move_unchecked(mv);
+        }
+
+        // One white pawn traded for one black pawn, both queens gone, and a
+        // white knight developed: recount from the piece list and compare.
+        let expected: u32 = board
+            .pieces()
+            .iter()
+            .map(|(_, piece)| match piece.piece_type {
+                PieceType::Pawn => 1,
+                PieceType::Knight | PieceType::Bishop => 3,
+                PieceType::Rook => 5,
+                PieceType::Queen => 9,
+                PieceType::King => 0,
+            })
+            .sum();
+        assert_eq!(board.material(), expected);
+        // The line trades both queens and a pair of pawns, so material must
+        // have dropped well below the starting 78.
+        assert_eq!(board.material(), 66);
     }
 
     #[test]

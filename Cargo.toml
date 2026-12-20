@@ -6,6 +6,7 @@ members = [
     "crates/demo",
     "crates/engine",
     "crates/gui",
+    "crates/mcts",
     "crates/network",
     "crates/python",
 ]
@@ -22,6 +23,7 @@ chess-again-core = { path = "crates/core",    version = "0.1.0" }
 chess-again-dataset = { path = "crates/dataset", version = "0.1.0" }
 chess-again-gui = { path = "crates/gui",  version = "0.1.0" }
 chess-again-network = { path = "crates/network", version = "0.1.0" }
+chess-again-mcts = { path = "crates/mcts", version = "0.1.0" }
 # external
 anyhow = "1.0.104"
 burn = { version = "0.22", default-features = false, features = ["std", "flex", "pytorch"] }

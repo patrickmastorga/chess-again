@@ -1699,6 +1699,8 @@ dependencies = [
  "chess-again-core",
  "chess-again-dataset",
  "chess-again-gui",
+ "chess-again-mcts",
+ "chess-again-network",
  "clap",
  "eframe",
  "egui",
@@ -1714,12 +1716,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "chess-again-mcts"
+version = "0.1.0"
+dependencies = [
+ "chess-again-core",
+]
+
+[[package]]
 name = "chess-again-network"
 version = "0.1.0"
 dependencies = [
  "burn",
  "chess-again-core",
  "chess-again-dataset",
+ "chess-again-mcts",
 ]
 
 [[package]]

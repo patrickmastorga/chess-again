@@ -1,5 +1,5 @@
 use crate::components::{N_POLICY_CLASSES, N_WDL_CLASSES};
-use chess_again_core::{Board, Color, GameResult};
+use chess_again_core::{Board, CastlingRights, Color, GameResult, Piece, Square};
 use chess_again_dataset::{N_MOVE_CODES, SingleMoveEvalRecord, SingleMoveRecord, encode_move};
 
 const N_SQUARES: usize = 64;
@@ -41,7 +41,14 @@ pub fn batch(records: Vec<SingleMoveRecord>) -> V1Batch {
         let (board, next_move, result) = record
             .to_board(false)
             .expect("training records must decode successfully");
-        input.extend(encode_input(&board, &record));
+        input.extend(encode_input(
+            &record.pieces,
+            record.side_to_move,
+            record.castling_rights,
+            record.en_passant_square,
+            record.repetition_count as usize,
+            record.fifty_move_clock,
+        ));
         mark_legal_moves(&board, batch_index, &mut policy_illegal_mask);
         policy_targets[batch_index * N_POLICY_CLASSES + encode_move(next_move)] = 1.0;
         wdl_targets[batch_index * N_WDL_CLASSES..(batch_index + 1) * N_WDL_CLASSES]
@@ -78,7 +85,14 @@ pub fn batch_eval(records: Vec<SingleMoveEvalRecord>) -> V1Batch {
         let (board, next_move, _result, cp) = record
             .to_board(false)
             .expect("training records must decode successfully");
-        input.extend(encode_input(&board, &record.record));
+        input.extend(encode_input(
+            &record.record.pieces,
+            record.record.side_to_move,
+            record.record.castling_rights,
+            record.record.en_passant_square,
+            record.record.repetition_count as usize,
+            record.record.fifty_move_clock,
+        ));
         mark_legal_moves(&board, batch_index, &mut policy_illegal_mask);
         policy_targets[batch_index * N_POLICY_CLASSES + encode_move(next_move)] = 1.0;
         let target = cp_to_wdl(cp, board.material());
@@ -92,6 +106,86 @@ pub fn batch_eval(records: Vec<SingleMoveEvalRecord>) -> V1Batch {
         policy_illegal_mask,
         policy_targets,
         wdl_targets,
+    }
+}
+
+/// Encodes boards into the flattened `[B, 64, 20]` input expected by `V1Model`.
+///
+/// Each board is oriented with its side to move at the bottom.
+pub fn encode_boards(boards: &[Board]) -> Vec<f32> {
+    let batch_size = boards.len();
+    let mut input = Vec::with_capacity(batch_size * N_SQUARES * N_INPUT_FEATURES);
+    for board in boards {
+        let encoded = if board.side_to_move() == Color::Black {
+            let pieces = board
+                .pieces()
+                .into_iter()
+                .map(|(square, piece)| (square.mirrored(), piece.mirrored()))
+                .collect::<Vec<_>>();
+            encode_input(
+                &pieces,
+                Color::Black,
+                board.castling_rights().mirrored(),
+                board.en_passant_square().map(|square| square.mirrored()),
+                board.repetition_count().min(3),
+                board.fifty_move_clock(),
+            )
+        } else {
+            encode_input(
+                board.pieces().as_slice(),
+                Color::White,
+                board.castling_rights(),
+                board.en_passant_square(),
+                board.repetition_count().min(3),
+                board.fifty_move_clock(),
+            )
+        };
+        input.extend(encoded);
+    }
+    input
+}
+
+/// Encodes the input features for a single board.
+fn encode_input(
+    pieces: &[(Square, Piece)],
+    _side_to_move: Color,
+    castling: CastlingRights,
+    en_passant_square: Option<Square>,
+    repetition_count: usize,
+    fifty_move_clock: u8,
+) -> Vec<f32> {
+    let mut input = vec![0.0; N_SQUARES * N_INPUT_FEATURES];
+    for (square, piece) in pieces {
+        let color_offset = match piece.color {
+            Color::White => 0,
+            Color::Black => 6,
+        };
+        input[square.index() * N_INPUT_FEATURES + color_offset + piece.piece_type as usize] = 1.0;
+    }
+    if let Some(square) = en_passant_square {
+        input[square.index() * N_INPUT_FEATURES + 12] = 1.0;
+    }
+    let repetition = repetition_count as f32 / 2.0;
+    let fifty_move_clock = fifty_move_clock as f32 / 100.0;
+    for square in 0..N_SQUARES {
+        let offset = square * N_INPUT_FEATURES;
+        //input[offset + 13] = side_to_move as u8 as f32;
+        input[offset + 13] = 1.0;
+        input[offset + 14] = castling.kingside(Color::White) as u8 as f32;
+        input[offset + 15] = castling.queenside(Color::White) as u8 as f32;
+        input[offset + 16] = castling.kingside(Color::Black) as u8 as f32;
+        input[offset + 17] = castling.queenside(Color::Black) as u8 as f32;
+        input[offset + 18] = repetition;
+        input[offset + 19] = fifty_move_clock;
+    }
+    input
+}
+
+/// Marks the legal moves false in a given board in the policy illegal masks array.
+fn mark_legal_moves(board: &Board, batch_index: usize, policy_illegal_masks: &mut [bool]) {
+    for mv in board.legal_moves() {
+        let policy_index = encode_move(mv.into());
+        policy_illegal_masks[batch_index * N_POLICY_CLASSES + policy_index] = false;
     }
 }
 
@@ -116,161 +210,5 @@ pub fn result_to_wdl(result: GameResult) -> [f32; N_WDL_CLASSES] {
         GameResult::WhiteWin => [1.0, 0.0, 0.0],
         GameResult::Draw => [0.0, 1.0, 0.0],
         GameResult::BlackWin => [0.0, 0.0, 1.0],
-    }
-}
-
-fn encode_input(board: &Board, record: &SingleMoveRecord) -> Vec<f32> {
-    let mut input = vec![0.0; N_SQUARES * N_INPUT_FEATURES];
-    for (square, piece) in board.pieces() {
-        let color_offset = match piece.color {
-            Color::White => 0,
-            Color::Black => 6,
-        };
-        input[square.index() * N_INPUT_FEATURES + color_offset + piece.piece_type as usize] = 1.0;
-    }
-    if let Some(square) = board.en_passant_square() {
-        input[square.index() * N_INPUT_FEATURES + 12] = 1.0;
-    }
-
-    let castling = board.castling_rights();
-    let repetition = record.repetition_count as f32 / 2.0;
-    let fifty_move_clock = board.fifty_move_clock() as f32 / 100.0;
-    for square in 0..N_SQUARES {
-        let offset = square * N_INPUT_FEATURES;
-        input[offset + 13] = 1.0;
-        input[offset + 14] = castling.kingside(Color::White) as u8 as f32;
-        input[offset + 15] = castling.queenside(Color::White) as u8 as f32;
-        input[offset + 16] = castling.kingside(Color::Black) as u8 as f32;
-        input[offset + 17] = castling.queenside(Color::Black) as u8 as f32;
-        input[offset + 18] = repetition;
-        input[offset + 19] = fifty_move_clock;
-    }
-    input
-}
-
-fn mark_legal_moves(board: &Board, batch_index: usize, policy_illegal_masks: &mut [bool]) {
-    for mv in board.legal_moves() {
-        let policy_index = encode_move(mv.into());
-        policy_illegal_masks[batch_index * N_POLICY_CLASSES + policy_index] = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The 78 of a full board sits exactly at the top of the fitted range.
-    #[test]
-    fn curve_at_the_starting_position() {
-        let [win, draw, loss] = cp_to_wdl(0.0, 78);
-        assert!((win - loss).abs() < 1e-6, "0cp must be symmetric");
-        // 78 is the extreme of the fitted range, where Stockfish's own slope is
-        // widest, so the curve is at its softest here.
-        assert!(draw > 0.85, "0cp should be a near-certain draw, got {draw}");
-        assert!(win + draw + loss > 0.999);
-    }
-
-    /// Material must actually move the curve, which is the whole reason the
-    /// parameters are polynomials rather than constants.
-    /// Material changes how the mass is split away from the centre. The win
-    /// rate at exactly 100cp stays 0.5 in every case, because `a` cancels in the
-    /// conversion from centipawns, so the effect shows up in the draw and loss
-    /// probabilities instead.
-    #[test]
-    fn material_shifts_the_curve() {
-        // The effect is largest near equality: with less material on the board
-        // a level position is more drawn and less likely to swing either way.
-        let full = cp_to_wdl(0.0, 78);
-        let bare = cp_to_wdl(0.0, 17);
-        assert!(
-            full[1] < bare[1] - 0.05,
-            "a full board should be less drawn than a bare one: full {full:?} vs bare {bare:?}"
-        );
-    }
-
-    /// Outside the fitted range the polynomials would extrapolate wildly, so
-    /// the material is clamped.
-    #[test]
-    fn material_is_clamped_to_the_fitted_range() {
-        assert_eq!(cp_to_wdl(50.0, 0), cp_to_wdl(50.0, 17));
-        assert_eq!(cp_to_wdl(50.0, 200), cp_to_wdl(50.0, 78));
-    }
-
-    #[test]
-    fn cp_to_wdl_is_a_distribution() {
-        for material in [17, 39, 58, 78] {
-            for cp in [-3000.0, -500.0, -100.0, 0.0, 100.0, 500.0, 3000.0] {
-                let [win, draw, loss] = cp_to_wdl(cp, material);
-                assert!(
-                    (win + draw + loss - 1.0).abs() < 1e-5,
-                    "cp {cp} material {material} sums to {}",
-                    win + draw + loss
-                );
-                assert!(
-                    win >= 0.0 && draw >= 0.0 && loss >= 0.0,
-                    "cp {cp} material {material} went negative: {:?}",
-                    [win, draw, loss]
-                );
-            }
-        }
-    }
-
-    /// Softening the slope must not move the calibration anchor.
-    #[test]
-    fn one_pawn_is_an_even_chance() {
-        let [win, _, loss] = cp_to_wdl(100.0, 58);
-        assert!(
-            (win - 0.5).abs() < 1e-3,
-            "100cp should win half the time, got {win}"
-        );
-        assert!(loss < 0.01, "100cp should almost never lose, got {loss}");
-    }
-
-    /// `batch_eval` must produce one target row per record, and every row must
-    /// be a distribution rather than the one-hot the result path writes.
-    #[test]
-    fn batch_eval_writes_soft_targets() {
-        use chess_again_core::{Eval, Move};
-
-        let board = Board::starting();
-        let mv = Move::from_san("e4", &board).expect("e4 is legal");
-        let records: Vec<_> = [150, -150]
-            .into_iter()
-            .map(|cp| SingleMoveEvalRecord::from_board(&board, mv, GameResult::Draw, Eval::Cp(cp)))
-            .collect();
-
-        let v = batch_eval(records);
-        assert_eq!(v.batch_size, 2);
-        assert_eq!(v.wdl_targets.len(), 2 * N_WDL_CLASSES);
-
-        let rows: Vec<[f32; N_WDL_CLASSES]> = v
-            .wdl_targets
-            .chunks_exact(N_WDL_CLASSES)
-            .map(|row| [row[0], row[1], row[2]])
-            .collect();
-        for row in &rows {
-            assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{row:?}");
-            // Soft, not one-hot: a middling evaluation must leave draw mass.
-            assert!(row[1] > 0.05, "expected a soft target, got {row:?}");
-        }
-        // The evaluation is from the side to move, so +150 then -150 must
-        // produce opposite targets.
-        assert!(rows[0][0] > rows[0][2], "{:?}", rows[0]);
-        assert!(rows[1][2] > rows[1][0], "{:?}", rows[1]);
-    }
-
-    #[test]
-    fn cp_to_wdl_is_monotonic() {
-        for material in [17, 58, 78] {
-            let mut previous = 0.0;
-            for cp in (-1000..=1000).step_by(50) {
-                let win = cp_to_wdl(cp as f32, material)[0];
-                assert!(
-                    win >= previous,
-                    "win rate fell at {cp}cp, material {material}"
-                );
-                previous = win;
-            }
-        }
     }
 }

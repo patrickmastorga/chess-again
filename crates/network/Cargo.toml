@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 chess-again-core = { workspace = true }
 chess-again-dataset = { workspace = true }
+chess-again-mcts = { workspace = true }
 burn = { workspace = true }
 
 [[bin]]

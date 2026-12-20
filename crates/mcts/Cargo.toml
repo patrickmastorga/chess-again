@@ -1,0 +1,9 @@
+[package]
+name = "chess-again-mcts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chess-again-core = { workspace = true }

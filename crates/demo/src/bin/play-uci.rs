@@ -167,7 +167,7 @@ fn is_engine_turn(board: &InteractiveGuiBoard) -> bool {
 /// Renders a score from White's point of view, e.g. "+0.32" or "mate in 3".
 fn format_eval(score: Eval, engine_color: Color) -> String {
     // Scores are from the engine's point of view.
-    let white_pov = |value: i64| {
+    let white_pov = |value: i32| {
         if engine_color == Color::Black {
             -value
         } else {
@@ -175,7 +175,7 @@ fn format_eval(score: Eval, engine_color: Color) -> String {
         }
     };
     match score {
-        Eval::Cp(cp) => format!("{:+.2}", white_pov(cp) as f64 / 100.0),
+        Eval::Cp(cp) => format!("{:+.2}", f64::from(white_pov(cp)) / 100.0),
         Eval::Mate(n) => match white_pov(n) {
             n if n > 0 => format!("mate in {n} for White"),
             n if n < 0 => format!("mate in {} for Black", -n),

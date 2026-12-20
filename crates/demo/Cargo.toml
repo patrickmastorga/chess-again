@@ -8,6 +8,8 @@ publish = false
 chess-again-core = { workspace = true }
 chess-again-dataset = { workspace = true }
 chess-again-gui = { workspace = true }
+chess-again-mcts = { workspace = true }
+chess-again-network = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -22,3 +24,12 @@ path = "src/bin/data-viz.rs"
 name = "play-uci"
 path = "src/bin/play-uci.rs"
 
+[[bin]]
+name = "play-network"
+path = "src/bin/play-network.rs"
+
+[features]
+default = []
+metal = ["chess-again-network/metal"]
+cuda = ["chess-again-network/cuda"]
+webgpu = ["chess-again-network/webgpu"]
